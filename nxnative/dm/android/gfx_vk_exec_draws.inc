@@ -600,6 +600,8 @@ have_pipeline:
         }
     }
     if (!(dbg_draw() & 2) && nbind) {
+        static struct { uint64_t addr, sz; uint32_t pgen; VkBuffer buf; VkDeviceSize off; } g_vbc[16];
+        uint32_t pgen = vk_pool_gen();
         int fresh = bc_fresh();
         uint32_t run_first = 0, run_cnt = 0;
         VkBuffer run_b[17]; VkDeviceSize run_o[17];
@@ -613,10 +615,17 @@ have_pipeline:
                     addr += adv;
                     if (sz > adv) sz -= adv; else sz = 0;
                 }
-                if (!vk_buf_pool_at(addr, 1, &buf, &off, &vp)) { buf = vk_zero_buffer(); off = 0; VKRED_ONCE(51, "vertex buffer outside the memory pools"); }
-                else if (sz && vp && addr + sz > vp->hi && vp->hi < vp->end) {
+                if (!g_div_binst_zero && b < 16 && g_vbc[b].pgen == pgen && g_vbc[b].addr == addr && g_vbc[b].sz == sz && g_vbc[b].buf) {
+                    buf = g_vbc[b].buf; off = g_vbc[b].off;
+                } else if (!vk_buf_pool_at(addr, 1, &buf, &off, &vp)) {
+                    buf = vk_zero_buffer(); off = 0; VKRED_ONCE(51, "vertex buffer outside the memory pools");
+                    if (b < 16) g_vbc[b].buf = VK_NULL_HANDLE;
+                } else if (sz && vp && addr + sz > vp->hi && vp->hi < vp->end) {
                     vk_cross(2, addr, sz, vp);
                     cross_chunk_stage(addr, sz, &buf, &off);
+                    if (b < 16) g_vbc[b].buf = VK_NULL_HANDLE;
+                } else if (!g_div_binst_zero && b < 16 && vp) {
+                    g_vbc[b] = (typeof(g_vbc[0])){addr, sz, pgen, buf, off};
                 }
             }
             if (g_var_now == 5) { buf = vk_zero_buffer(); off = 0; }

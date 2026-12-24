@@ -64,7 +64,8 @@ static uint64_t mem_handle(uint64_t h) {
 static uint32_t g_dispatch[3], g_draw_binst;
 static uint64_t g_ssbo_gen[6];
 static struct { uint64_t epoch, pset_gen, ssbo_gen; uint32_t binst; VkBuffer b; VkDeviceSize o; int is_const; } g_drv0_fast[3];
-typedef struct { uint64_t gtex, vdrop, prel, dnow, fence, samp_seq; } stage_snap_t;
+uint64_t nvn_sparse_gen(void);
+typedef struct { uint64_t gtex, vdrop, prel, dnow, vgen, fence, samp_seq; } stage_snap_t;
 static stage_snap_t g_tex_snap; static int g_tex_snap_on;
 #define SB_ALIGN 256   // storage buffers are bound from this boundary below their address (dm/android/tools/shader_vk.py SB_ALIGN, which the shaders were translated for)
 static void drv_segment(int st, int bank, uint8_t *d, int dyn) {
@@ -139,7 +140,7 @@ extern uint64_t g_tex_gen;
 uint64_t nvn_dirty_now(void);
 uint64_t mtl_samp_seq(void);
 enum { TVC = 8192 };
-static struct { uint64_t epoch, gen, vdrop, dirty, pkg_rel; int tid, dim, arr, num, sc; uint8_t unclamped, persist; VkImageView v; vkimg_t *im; } g_tvc[TVC];
+static struct { uint64_t epoch, gen, vdrop, dirty, pkg_rel, vgen; int tid, dim, arr, num, sc; uint8_t unclamped, persist; VkImageView v; vkimg_t *im; } g_tvc[TVC];
 // what a view's texels are, as gfx_vk_shader.c's integer-texel variants need it: 0 float, 1 uint (unsigned integer formats, a stencil), 2 int
 static int view_num(const tex_t *t, const view_t *v) {
     const vkfmt_t *f = vk_fmt(v && v->set_format ? v->format : t->d.format); if (!f) return 0;
@@ -177,11 +178,12 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
     uint64_t vdrop = g_tex_snap_on ? g_tex_snap.vdrop : __atomic_load_n(&g_view_drop_gen, __ATOMIC_ACQUIRE);
     uint64_t prel = g_tex_snap_on ? g_tex_snap.prel : __atomic_load_n(&g_pkg_rel_gen, __ATOMIC_ACQUIRE);
     uint64_t dnow = g_tex_snap_on ? g_tex_snap.dnow : nvn_dirty_now();
+    uint64_t vgen = g_tex_snap_on ? g_tex_snap.vgen : nvn_sparse_gen();
     uint64_t fence = g_tex_snap_on ? g_tex_snap.fence : mtl_last_fence() + 1;
     int tvc_ok = g_tvc[ck].gen == gtex && g_tvc[ck].tid == tid && g_tvc[ck].dim == b->dim && g_tvc[ck].arr == (b->flags & 1) && g_tvc[ck].sc == sc &&
         (g_tvc[ck].epoch == g_set_epoch ||
          (g_persist_desc && g_tvc[ck].persist && g_tvc[ck].vdrop == vdrop &&
-          (g_tvc[ck].persist == 1 || (g_tvc[ck].dirty == dnow && g_tvc[ck].pkg_rel == prel))));
+          (g_tvc[ck].persist == 1 || (g_tvc[ck].dirty == dnow && g_tvc[ck].pkg_rel == prel && g_tvc[ck].vgen == vgen))));
     if (tid && g_var_now != 3 && !g_tracing && !logfs && tvc_ok) {
         vkimg_t *im = g_tvc[ck].im;
         ii->imageView = g_tvc[ck].v;
@@ -240,9 +242,9 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
         }
         if (ii->imageView) {
             num = view_num(t, v);
-            if (im && !im->lin_mem && !im->novl && !im->pkg_sparse && !(im->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)))
-                pk = im->packaged ? 2 : 1;
-            g_tvc[ck].epoch = g_set_epoch; g_tvc[ck].gen = gtex; g_tvc[ck].vdrop = vdrop; g_tvc[ck].dirty = dnow; g_tvc[ck].pkg_rel = prel;
+            if (im && !im->lin_mem && !im->novl && !(im->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)))
+                pk = (im->packaged || im->pkg_sparse) ? 2 : 1;
+            g_tvc[ck].epoch = g_set_epoch; g_tvc[ck].gen = gtex; g_tvc[ck].vdrop = vdrop; g_tvc[ck].dirty = dnow; g_tvc[ck].pkg_rel = prel; g_tvc[ck].vgen = vgen;
             g_tvc[ck].tid = tid; g_tvc[ck].dim = b->dim; g_tvc[ck].arr = b->flags & 1; g_tvc[ck].v = ii->imageView; g_tvc[ck].im = im;
             g_tvc[ck].num = num; g_tvc[ck].sc = sc; g_tvc[ck].unclamped = (uint8_t)u; g_tvc[ck].persist = (uint8_t)pk;
         }
@@ -489,7 +491,7 @@ static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescrip
 // first build gave them: the fence it names is the same for the whole submission. Not for compute (its driver segment holds the dispatch size and its storage
 // buffers are marked written), nor for a shader that reads handles or addresses from uniform buffer memory (that memory changes under the same bindings).
 // DM_VK_X_NOSETMEMO=1 (live): always collected. DM_VK_X_SETVERIFY=1 (live): one hit in 64 is collected anyway and compared, [RED] on a difference
-enum { MEMO_CB = 16, MEMO_SB = 16, MEMO_REFS = 48, MEMO_BUCKETS = 128, MEMO_WAYS = 8 };
+enum { MEMO_CB = 16, MEMO_SB = 16, MEMO_REFS = 48, MEMO_BUCKETS = 512, MEMO_WAYS = 8 };
 enum { REF_TEX_SLOT = 1, REF_SAMP_SLOT = 2, REF_IMG_SLOT = 3, REF_SBUF_SLOT = 4 };
 static uint64_t g_ssbo_slot_gen[6][16];
 // storage buffer / ubo-ptr descriptor (stage_set, set_memo_get)
@@ -525,7 +527,7 @@ static void sbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, uint64_t 
 }
 typedef struct {
     vkshader_t *s;
-    uint64_t epoch, pset_gen, vdrop, dirty, pkg_rel;
+    uint64_t epoch, pset_gen, vdrop, dirty, pkg_rel, vgen;
     uint64_t bind, ubo, ubd, tex, samp, ssbo_gen;
     uint64_t h, um, im, cgen[MEMO_CB], sgen[MEMO_SB];
     uint64_t img_w0_mask, img_stor_mask;
@@ -588,6 +590,7 @@ static int set_memo_get(int st, vkshader_t *s, uint32_t *dofs, int *bk_out, int 
     uint64_t vdrop = __atomic_load_n(&g_view_drop_gen, __ATOMIC_ACQUIRE);
     uint64_t prel = __atomic_load_n(&g_pkg_rel_gen, __ATOMIC_ACQUIRE);
     uint64_t dnow = nvn_dirty_now();
+    uint64_t vgen = nvn_sparse_gen();
     uint32_t gpool = vk_pool_gen();
     unsigned bk = memo_bucket_for(st, s);
     unsigned first = g_smemo_last[st][bk] & (MEMO_WAYS - 1);
@@ -599,7 +602,7 @@ static int set_memo_get(int st, vkshader_t *s, uint32_t *dofs, int *bk_out, int 
         if (m->s != s || m->tex != gtex || m->samp != gsamp || m->pool != gpool || m->binst != g_draw_binst) continue;
         if (m->persist) {
             if (!g_persist_desc || !g_pset_safe || m->pset_gen != g_pset_gen || m->vdrop != vdrop) continue;
-            if (m->has_pkg && (m->dirty != dnow || m->pkg_rel != prel)) continue;
+            if (m->has_pkg && (m->dirty != dnow || m->pkg_rel != prel || m->vgen != vgen)) continue;
         } else {
             if (m->epoch != g_set_epoch) continue;
         }
@@ -716,9 +719,9 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
     if (memo && set_memo_get(st, s, dofs, &hit_bk, &hit_way)) { static unsigned nv; if (!g_x_setverify || ++nv % 64) { g_set_memo++; return g_smemo[st][hit_bk][hit_way].set; }
         verify = 1; memcpy(vd, dofs, sizeof *dofs * (size_t)s->ndyn); vum = g_num_um; vim = g_num_im; }
     uint64_t gtex = __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE), gsamp = __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE);   // before collecting: a change racing it (game thread) leaves the memo outdated
-    uint64_t vdrop = __atomic_load_n(&g_view_drop_gen, __ATOMIC_ACQUIRE), prel = __atomic_load_n(&g_pkg_rel_gen, __ATOMIC_ACQUIRE), dnow = nvn_dirty_now();
+    uint64_t vdrop = __atomic_load_n(&g_view_drop_gen, __ATOMIC_ACQUIRE), prel = __atomic_load_n(&g_pkg_rel_gen, __ATOMIC_ACQUIRE), dnow = nvn_dirty_now(), vgen = nvn_sparse_gen();
     uint32_t gpool = vk_pool_gen();
-    g_tex_snap = (stage_snap_t){gtex, vdrop, prel, dnow, mtl_last_fence() + 1, UINT64_MAX};
+    g_tex_snap = (stage_snap_t){gtex, vdrop, prel, dnow, vgen, mtl_last_fence() + 1, UINT64_MAX};
     g_tex_snap_on = 1;
     VkDescriptorSet set = VK_NULL_HANDLE; struct { uint32_t b, o; int i; } dp[96]; int nd = 0; uint64_t tb0 = tick();
     VkWriteDescriptorSet w[96]; VkDescriptorBufferInfo bi[96]; VkDescriptorImageInfo ii[96 * 4]; VkBufferView bv[128]; uint32_t nw = 0, nii = 0, nbv = 0;
@@ -970,7 +973,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
             g_memo_last_evicted[st][bk] = m->s;
             __atomic_fetch_add(&g_set_memo_stats[st][4], 1, __ATOMIC_RELAXED);
         }
-        m->s = s; m->epoch = g_set_epoch; m->pset_gen = g_pset_gen; m->vdrop = vdrop; m->dirty = dnow; m->pkg_rel = prel;
+        m->s = s; m->epoch = g_set_epoch; m->pset_gen = g_pset_gen; m->vdrop = vdrop; m->dirty = dnow; m->pkg_rel = prel; m->vgen = vgen;
         m->bind = g_bind_gen[st]; m->ubo = g_ubo_gen[st]; m->ubd = g_ubd_gen; m->tex = gtex; m->samp = gsamp; m->ssbo_gen = g_ssbo_gen[st];
         m->pool = gpool; m->binst = g_draw_binst;
         m->h = h; m->um = g_num_um; m->im = g_num_im; m->set = set;

@@ -11,14 +11,28 @@ static int rt_same(const p_set_rt *r) {   // the targets the open pass draws int
     if (r->has_dview != S.rt_has_dview || (r->has_dview && memcmp(&r->dview, &S.rt_dview, sizeof S.rt_dview))) return 0;
     return 1;
 }
+static int rt_empty(const p_set_rt *r) {
+    int n = r->n > 8 ? 8 : r->n;
+    for (int i = 0; i < n; i++)
+        if (r->color[i] != NULL) return 0;
+    return r->depth == NULL;
+}
+static inline void rt_flush_unbound(void) {
+    if (!S.rt_unbound) return;
+    vk_end_pass();
+}
 static void set_rt(const p_set_rt *r) {
+    int same = S.pass_open && !g_x_nokeep && rt_same(r);
+    int defer_empty = !same && S.pass_open == 1 && !g_x_nokeep && g_order_keep && rt_empty(r);
     if (g_x_tracepass == -2) {   // (DM_VK_TRACE_PASS=-2 lists the render target changes too: each target's serial and memory)
         char t[512]; int o = 0; for (int i = 0; i < r->n && i < 8 && o < 400; i++) { const tex_t *c = r->color[i]; o += snprintf(t + o, sizeof t - (size_t)o, " c%d %s", i, c && c->magic == MAGIC('T', 'E', 'X', 0) ? "" : "-");
             if (c && c->magic == MAGIC('T', 'E', 'X', 0)) o += snprintf(t + o, sizeof t - (size_t)o, "#%llu@%p", (unsigned long long)c->serial, (void *)c->mem); }
         const tex_t *d = r->depth; VKLOG("--- set targets:%s depth %s#%llu@%p%s", t, d && d->magic == MAGIC('T', 'E', 'X', 0) ? "" : "(none) ", d ? (unsigned long long)d->serial : 0ull, d ? (void *)d->mem : NULL,
-                                         S.pass_open && !g_x_nokeep && rt_same(r) ? " (the same: the pass goes on)" : ""); }
-    if (S.pass_open && !g_x_nokeep && rt_same(r)) { g_vkst.rt_kept++; return; }   // the same targets again (Unity sets them before many draws): the pass goes on
+                                         same ? " (the same: the pass goes on)" : defer_empty ? " (deferred empty unbind)" : ""); }
+    if (same) { S.rt_unbound = 0; g_vkst.rt_kept++; return; }   // the same targets again (Unity sets them before many draws): the pass goes on
+    if (defer_empty) { S.rt_unbound = 1; return; }
     vk_end_pass();
+    S.rt_unbound = 0;
     S.rt_n = r->n > 8 ? 8 : r->n;
     for (int i = 0; i < S.rt_n; i++) {
         S.rt_has_col[i] = r->color[i] != NULL && r->color[i]->magic == MAGIC('T', 'E', 'X', 0); if (S.rt_has_col[i]) S.rt_col[i] = *r->color[i];
@@ -120,8 +134,8 @@ static void exec_ops(const uint8_t *p) {
         case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, a + 8, 8); vk_sub_update(d, a + 16, n);
             if (g_x_tracepass == -2) VKLOG("--- uniform update %#llx, %llu bytes, after pass %d", (unsigned long long)d, (unsigned long long)n, g_sub_pass - 1); break; }
         case OP_SET_RT: set_rt((const p_set_rt *)a); break;
-        case OP_CLEAR_COLOR: if (!g_rc_skip) { clear_color((const p_clear_color *)a); pixel_history_record(1, -1, 0, 0, 0, 0, 0); } break;
-        case OP_CLEAR_DS: if (!g_rc_skip) { clear_ds((const p_clear_ds *)a); pixel_history_record(2, -1, 0, 0, 0, 0, 0); } break;
+        case OP_CLEAR_COLOR: if (!g_rc_skip) { rt_flush_unbound(); clear_color((const p_clear_color *)a); pixel_history_record(1, -1, 0, 0, 0, 0, 0); } break;
+        case OP_CLEAR_DS: if (!g_rc_skip) { rt_flush_unbound(); clear_ds((const p_clear_ds *)a); pixel_history_record(2, -1, 0, 0, 0, 0, 0); } break;
         case OP_VIEWPORTS: { const p_viewports *v = (const p_viewports *)a; for (int i = 0; i < v->n && v->first + i < 16; i++) if (memcmp(S.vp[v->first + i], v->v[i], 16)) { memcpy(S.vp[v->first + i], v->v[i], 16); g_dyn_dirty |= DYN_VP; } break; }
         case OP_SCISSOR: { const p_scissor *sc = (const p_scissor *)a; if (!S.sc_set || memcmp(&S.sc, sc, sizeof *sc)) { S.sc = *sc; S.sc_set = 1; g_dyn_dirty |= DYN_SC; } break; }
         case OP_DEPTH_RANGE: { const p_depth_range *d = (const p_depth_range *)a; if (S.dnear != d->n || S.dfar != d->f) { S.dnear = d->n; S.dfar = d->f; g_dyn_dirty |= DYN_VP; } break; }
@@ -155,14 +169,14 @@ static void exec_ops(const uint8_t *p) {
         case OP_DEPTH_CLAMP: { int on = ((const p_depth_clamp *)a)->on; if (S.depth_clamp != on) { S.depth_clamp = on; g_pipe_gen++; } break; }
         case OP_RAST_DISCARD: { int on = ((const p_rast_discard *)a)->on; if (S.rast_discard != on) { S.rast_discard = on; g_pipe_gen++; g_dyn_dirty |= DYN_RAST; } break; }
         case OP_PRIM_RESTART: { int on = ((const p_prim_restart *)a)->on; if (S.prim_restart != on) { S.prim_restart = on; g_pipe_gen++; } break; }
-        case OP_DRAW: { if (g_rc_skip) break; p_draw t; const p_draw *d = draw_rec(a, h.size, &t); uint64_t before = g_vkst.draws; draw(d);
+        case OP_DRAW: { if (g_rc_skip) break; rt_flush_unbound(); p_draw t; const p_draw *d = draw_rec(a, h.size, &t); uint64_t before = g_vkst.draws; draw(d);
             pixel_history_record(3, g_draw_i - 1, g_vkst.draws != before, d->count, d->instances, 0, d->first); break; }
-        case OP_DRAW_IDX: { if (g_rc_skip) break; p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t); uint64_t before = g_vkst.draws; draw_idx(d);
+        case OP_DRAW_IDX: { if (g_rc_skip) break; rt_flush_unbound(); p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t); uint64_t before = g_vkst.draws; draw_idx(d);
             pixel_history_record(4, g_draw_i - 1, g_vkst.draws != before, d->count, d->instances, d->ibuf, d->base_vertex); break; }
         case OP_DISPATCH: dispatch((const p_dispatch *)a); break;
         case OP_BARRIER: {   // keep pass open across safe order/invalidate barriers when g_order_keep is active and the pass has no shader-memory or TF writes
             int32_t bits = *(const int32_t *)a;
-            int defer_keep = (S.pass_open == 2);
+            int defer_keep = g_order_keep && S.pass_open == 2 && !g_pass_wmem && !g_tf_in_pass && !(bits & ~order_keep_mask());
             int keep = !defer_keep && g_order_keep && S.pass_open == 1 && !g_pass_wmem && !g_tf_in_pass && !(bits & ~order_keep_mask());
             if (g_x_listpasses) VKLOG("    barrier %#x%s", bits, defer_keep ? " (deferred pass: kept for loadOp clear)" : keep ? " (order only: decided at the next draw)" : "");
             if (defer_keep) {
@@ -185,7 +199,7 @@ static void exec_ops(const uint8_t *p) {
         case OP_COPY_T2T: copy_t2t((const p_copy_t2t *)a); break;
         case OP_CLEAR_TEX: clear_tex((const p_clear_tex *)a); break;
         case OP_RENDER_COND: render_cond((const p_render_cond *)a); break;   // recorded only with the profile key render_cond (hle_nvn.c)
-        case OP_DRAW_TF: if (!g_rc_skip) draw_tf((const p_draw_tf *)a); break;
+        case OP_DRAW_TF: if (!g_rc_skip) { rt_flush_unbound(); draw_tf((const p_draw_tf *)a); } break;
         case OP_TF_BIND: { const p_tf_bind *b = (const p_tf_bind *)a; if (b->index >= 0 && b->index < 4) g_tf[b->index] = *b; break; }
         case OP_TF_STATE: if (!V.has_xfb) VKRED_ONCE(80, "transform feedback: the device has none, its draws write nothing"); tf_state((const p_tf_state *)a); break;
         case OP_VP_SWIZZLE: { const p_vp_swizzle *b = (const p_vp_swizzle *)a; if (memcmp(S.vp_sw[b->first], b->sw, 4 * (size_t)b->n)) { memcpy(S.vp_sw[b->first], b->sw, 4 * (size_t)b->n); g_dyn_dirty |= DYN_VP; } break; }

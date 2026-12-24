@@ -6,6 +6,7 @@ static VkRenderingAttachmentInfo P_ca[8], P_da, P_sa; static VkRenderingInfo P_r
 uint64_t g_tbdr_stats[4];   // [0]=fast_clear, [1]=dep_drop, [2]=dstore_none, [3]=sstore_none
 static const uint8_t *g_exec_next_op;
 static int rt_same(const p_set_rt *r);
+static int rt_empty(const p_set_rt *r);
 static int prog_vs_reads_mem(const p_bind_program *bp);
 static int pixel_history_busy(void);
 // NVN may bind one subresource in multiple colour slots while masking all but
@@ -134,17 +135,18 @@ static int pass_vs_reads_mem_ahead(void) {
     if (!on) return 1;
     if (!vk_bundle_any_vs_reads_mem()) return 0;
     if ((S.sh[0] && S.sh[0]->vs_reads_mem) || !g_exec_next_op) return 1;
-    const uint8_t *q = g_exec_next_op;
+    const uint8_t *q = g_exec_next_op; int unbound = 0;
     for (int step = 0; step < 512; step++) {
         op_hdr h; memcpy(&h, q, sizeof h);
         if (h.size < 8) return 1;
         const uint8_t *a = q + 8;
         switch (h.op) {
         case OP_BIND_PROGRAM:
-            if (prog_vs_reads_mem((const p_bind_program *)a)) return 1;
+            if (!unbound && prog_vs_reads_mem((const p_bind_program *)a)) return 1;
             break;
         case OP_SET_RT:
-            if (!g_x_nokeep && rt_same((const p_set_rt *)a)) break;
+            if (!g_x_nokeep && rt_same((const p_set_rt *)a)) { unbound = 0; break; }
+            if (!g_x_nokeep && g_order_keep && rt_empty((const p_set_rt *)a)) { unbound = 1; break; }
             return 0;
         case OP_BARRIER:
             if (g_order_keep && !(*(const int32_t *)a & ~order_keep_mask())) break;
@@ -770,7 +772,8 @@ void vk_end_pass(void) {
     if (S.pass_open == 1) crumb_mark(0);
     g_pdiag_cnt = g_pdiag_inst = g_pdiag_ind = g_pdiag_idx = g_pdiag_prim = g_pdiag_fb_copy = 0;
     g_pdiag_vs = g_pdiag_fs = 0;
-    S.pass_open = 0; P_cleared = 0; P_cut_touch = 0; P_dep_detached = 0; P_dep_ro = 0; P_sten_ro = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0; g_order_pending = 0;
+    S.pass_open = 0; P_cleared = 0; P_cut_touch = 0; P_dep_detached = 0; P_dep_ro = 0; P_sten_ro = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0;
+    if (S.rt_unbound) { S.rt_n = 0; S.rt_has_dep = 0; S.rt_has_dview = 0; S.rt_unbound = 0; } g_order_pending = 0;
 }
 // a pass end before something that reads or writes pool memory other than through a uniform binding (copies, fills, dispatches, buffer ↔ texture
 // copies, the submission's end): the deferred uniform updates land first (draws read them through their shadows, so ordinary pass ends keep them)
@@ -1138,7 +1141,7 @@ static int pass_depth_unused_ahead(void) {
     for (int i = 0; i < S.ncol && i < 8; i++) if (P_ca[i].imageView) { has_col = 1; break; }
     if (!has_col) return 0;
     ds_st ds = S.ds;
-    const uint8_t *q = g_exec_next_op;
+    int unbound = 0; const uint8_t *q = g_exec_next_op;
     for (int step = 0; step < 512; step++) {
         op_hdr h; memcpy(&h, q, sizeof h);
         if (h.size < 8) return 0;
@@ -1152,12 +1155,15 @@ static int pass_depth_unused_ahead(void) {
         case OP_DRAW:
         case OP_DRAW_IDX:
         case OP_DRAW_TF:
+            if (unbound) return 1;
             if (ds.dt || ds.dw || ds.st) return 0;
             break;
         case OP_CLEAR_DS:
+            if (unbound) return 1;
             return 0;
         case OP_SET_RT:
-            if (!g_x_nokeep && rt_same((const p_set_rt *)a)) break;
+            if (!g_x_nokeep && rt_same((const p_set_rt *)a)) { unbound = 0; break; }
+            if (!g_x_nokeep && g_order_keep && rt_empty((const p_set_rt *)a)) { unbound = 1; break; }
             return 1;
         case OP_BARRIER: {
             int32_t bits = *(const int32_t *)a;
@@ -1214,7 +1220,7 @@ static void try_ds_store_none(void) {
     if (!can_d && !can_s) return;
     ds_st ds = S.ds;
     int ended = 0;
-    const uint8_t *q = g_exec_next_op;
+    int unbound = 0; const uint8_t *q = g_exec_next_op;
     for (int step = 0; step < 512; step++) {
         op_hdr h; memcpy(&h, q, sizeof h);
         if (h.size < 8) return;
@@ -1228,17 +1234,21 @@ static void try_ds_store_none(void) {
         case OP_DRAW:
         case OP_DRAW_IDX:
         case OP_DRAW_TF:
+            if (unbound) { ended = 1; break; }
             if (ds.dw) can_d = 0;
             if (ds.st) can_s = 0;
             if (!can_d && !can_s) return;
             break;
         case OP_CLEAR_DS:
+            if (unbound) { ended = 1; break; }
+            return;
         case OP_JUMP:
         case OP_CALL:
         case OP_RENDER_COND:
             return;
         case OP_SET_RT:
-            if (!g_x_nokeep && rt_same((const p_set_rt *)a)) break;
+            if (!g_x_nokeep && rt_same((const p_set_rt *)a)) { unbound = 0; break; }
+            if (!g_x_nokeep && g_order_keep && rt_empty((const p_set_rt *)a)) { unbound = 1; break; }
             ended = 1;
             break;
         case OP_BARRIER:

@@ -523,6 +523,21 @@ static NVNformat texture_backing_format(NVNformat format) {
 typedef struct { uint64_t pool; int64_t off; nvn_texdesc d; uint8_t family; } akey;
 static nvn_hmap g_by_key = {.klen = sizeof(akey)};     // akey → vkimg_t*
 static nvn_hmap g_by_serial = {.klen = sizeof(uint64_t)};  // serial → vkimg_t* (images with no storage key: no pool memory)
+typedef struct { int64_t off, end; vkimg_t *im; } imgspan;
+typedef struct { imgspan *v; akey *k; uint32_t n, cap; } imgpool;
+static nvn_hmap g_pool_imgs = {.klen = sizeof(uint64_t)};
+static void imgpool_add(vkimg_t *im, const akey *k) {
+    imgpool *p = nvn_hm_get(&g_pool_imgs, &im->pool);
+    if (!p) { if (!(p = calloc(1, sizeof *p))) abort(); nvn_hm_put(&g_pool_imgs, &im->pool, p); }
+    if (p->n == p->cap) { p->cap = p->cap ? 2 * p->cap : 8; p->v = realloc(p->v, p->cap * sizeof *p->v); p->k = realloc(p->k, p->cap * sizeof *p->k); if (!p->v || !p->k) abort(); }
+    p->v[p->n] = (imgspan){im->off, im->off + im->size, im}; memcpy(&p->k[p->n], k, sizeof *k); im->pix = ++p->n;
+}
+static void imgpool_del(vkimg_t *im) {
+    imgpool *p = im->pix ? nvn_hm_get(&g_pool_imgs, &im->pool) : NULL; if (!p) return;
+    uint32_t i = im->pix - 1, l = --p->n; im->pix = 0;
+    if (i != l) { p->v[i] = p->v[l]; memcpy(&p->k[i], &p->k[l], sizeof(akey)); p->v[i].im->pix = i + 1; }
+    if (!l) { nvn_hm_del(&g_pool_imgs, &im->pool); free(p->v); free(p->k); free(p); }
+}
 static pthread_mutex_t g_img_mu = PTHREAD_MUTEX_INITIALIZER;
 // Each owning key remains unique. Exact descriptions win, including packaged/plain
 // peers. A family admits a metadata peer only after that exact format has joined;
@@ -693,6 +708,9 @@ void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im) {
 // and uploaded again when a mapping in its range changes or the CPU writes a physical page behind it (nvn_sparse_since), as the Mac's replay does
 int nvn_sparse_pool(const void *pool); uint64_t nvn_sparse_gen(void); uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n);
+int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n);
+static void vk_tex_view_drop_all(vkimg_t *im);
+static int mem_any(const uint8_t *p, uint64_t n);
 static int sparse_tex(const tex_t *t) { return t->pool && nvn_sparse_pool(t->pool); }
 uint64_t g_pkg_n, g_pkg_bytes, g_pkg_ns;   // packaged texture uploads: count, bytes, CPU time (the replay's per-frame line)
 static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f);
@@ -710,6 +728,16 @@ static inline const uint8_t *tex_mem(const tex_t *t) {
     }
     return NULL;
 }
+static int sparse_level_mapped(const tex_t *t, const uint8_t *tmem, unsigned lv, unsigned ly) {
+    uint64_t layer_off = (uint64_t)ly * t->L.layer_size;
+    uint64_t lv_off = nvn_tex_level_offset(&t->d, lv);
+    unsigned nlv = t->d.levels ? t->d.levels : 1;
+    uint64_t lv_end = (lv + 1 < nlv) ? nvn_tex_level_offset(&t->d, lv + 1) : t->L.layer_size;
+    if (layer_off + lv_off >= t->L.size) return 1;
+    if (layer_off + lv_end > t->L.size) lv_end = t->L.size - layer_off;
+    if (lv_end <= lv_off) return 1;
+    return nvn_sparse_mapped(t->pool, (uint64_t)(uintptr_t)tmem + layer_off + lv_off, lv_end - lv_off);
+}
 static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
     pkg_upload_(im, t, f);
@@ -726,12 +754,19 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     if (im->packaged < 100) im->packaged++;
     VkCommandBuffer cb = vk_upload_cmd();
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
-    const uint8_t *mem = tmem; uint8_t *copy = NULL;
+    const uint8_t *mem = tmem; uint8_t *copy = NULL; uint64_t miss = 0; uint32_t old_valid = im->pkg_mip_valid;
     if ((im->pkg_sparse = is_sparse)) {   // through the page table (see above); its physical pages stay protected, so no sweep releases them (pkg_mem NULL)
         im->pkg_vgen = nvn_sparse_gen(); nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size); im->pkg_stamp = nvn_dirty_now(); im->pkg_seen = im->pkg_stamp;
         im->pkg_span = NULL; im->pkg_mem = NULL; im->pkg_len = 0; im->pkg_released = 0;
         if (!(copy = malloc(t->L.size))) return;
-        uint64_t miss = nvn_sparse_copy(t->pool, copy, (uint64_t)(uintptr_t)tmem, t->L.size); mem = copy;
+        miss = nvn_sparse_copy(t->pool, copy, (uint64_t)(uintptr_t)tmem, t->L.size); mem = copy;
+        uint64_t shash = pkg_hash(copy, t->L.size);
+        if (im->gpu_w && (shash == im->pkg_hash || !mem_any(copy, t->L.size))) {
+            im->pkg_hash = shash;
+            free(copy);
+            return;
+        }
+        im->pkg_hash = shash;
         { static int n; const char *e = getenv("DM_VK_LOG_SPARSE"); if (e && atoi(e) && n < 400) { n++;   // which sparse textures are read, and how much of them was not mapped yet
             VKLOG("sparse upload: serial %llu %ux%ux%u format %#x levels %u flags %#x size %#llx mem %p pool %p tileH %u: %#llx bytes not mapped%s", (unsigned long long)t->serial, t->d.width, t->d.height,
                   t->d.depth, t->d.format, im->levels, t->d.flags, (unsigned long long)t->L.size, (const void *)tmem, t->pool, t->L.tileH, (unsigned long long)miss, im->packaged > 1 ? " (again)" : ""); } }
@@ -748,7 +783,11 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
             unsigned slv = lv + (unsigned)im->bc_half;
             uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = im->d >> lv ? im->d >> lv : 1;
             uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by * z;
+            int lv_mapped = 1;
             for (unsigned ly = 0; ly < im->layers; ly++) {
+                int mapped = (!is_sparse || miss == 0) ? 1 : sparse_level_mapped(t, tmem, slv, ly);
+                if (!mapped) lv_mapped = 0;
+                if (is_sparse && !mapped && lv < 32 && (im->pkg_mip_valid & (1u << lv))) continue;
                 uint8_t *blocks = malloc(slab);
                 if (!blocks) { free(copy); return; }
                 if (nvn_deswizzle(&t->d, slv, ly, mem, blocks, pitch)) { free(blocks); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
@@ -757,6 +796,7 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
                 VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
                 vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
             }
+            if (is_sparse && lv_mapped && lv < 32) im->pkg_mip_valid |= (1u << lv);
         }
     } else if (im->bc_half) {
         unsigned slv = (im->bc_half == 2 && im->orig_levels == 2) ? 1u : 0u;
@@ -766,7 +806,11 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
         uint32_t bx = (sw + bw - 1) / bw, by = (sh + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by;
         size_t strip_bytes = (size_t)sw * (sh < VK_BC_STRIP_ROWS ? sh : VK_BC_STRIP_ROWS) * f->dbpp, half_bytes = (size_t)im->w * im->h * f->dbpp;
         uint32_t half_w = sw > 1 ? sw >> 1 : 1, half_h = sh > 1 ? sh >> 1 : 1;
+        int lv_mapped = 1;
         for (unsigned ly = 0; ly < im->layers; ly++) {
+            int mapped = (!is_sparse || miss == 0) ? 1 : sparse_level_mapped(t, tmem, slv, ly);
+            if (!mapped) lv_mapped = 0;
+            if (is_sparse && !mapped && (im->pkg_mip_valid & 1u)) continue;
             uint8_t *blocks = malloc(slab), *full = malloc(strip_bytes);
             uint8_t *half_buf = dsh >= 2 ? malloc((size_t)half_w * half_h * f->dbpp) : NULL;
             if (!blocks || !full || (dsh >= 2 && !half_buf)) { free(blocks); free(full); free(half_buf); free(copy); return; }
@@ -783,10 +827,15 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
             VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, ly, 1}, {0, 0, 0}, {im->w, im->h, 1}};
             vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
         }
+        if (is_sparse && lv_mapped) im->pkg_mip_valid |= 1u;
     } else for (unsigned lv = 0; lv < im->levels; lv++) {
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = im->d >> lv ? im->d >> lv : 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by * z;
+        int lv_mapped = 1;
         for (unsigned ly = 0; ly < im->layers; ly++) {
+            int mapped = (!is_sparse || miss == 0) ? 1 : sparse_level_mapped(t, tmem, lv, ly);
+            if (!mapped) lv_mapped = 0;
+            if (is_sparse && !mapped && lv < 32 && (im->pkg_mip_valid & (1u << lv))) continue;
             int need_btnimg = (lv == 0 && ly == 0 && is_shadow_btnimg_candidate(t, im) && (slab == SHADOW_BTNIMG_BYTES || slab == SONIC_BTNIMG_BYTES));
             VkBuffer sb; VkDeviceSize so; uint8_t *blocks = (f->dec || need_btnimg) ? malloc(slab) : NULL, *dst = blocks ? blocks : vk_scratch(slab, 16, &sb, &so);
             if ((f->dec || need_btnimg) && !blocks) { free(copy); return; }
@@ -803,7 +852,9 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
             VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
             vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
         }
+        if (is_sparse && lv_mapped && lv < 32) im->pkg_mip_valid |= (1u << lv);
     }
+    if (is_sparse && im->pkg_mip_valid != old_valid && old_valid != 0) vk_tex_view_drop_all(im);
     free(copy);
 }
 
@@ -880,8 +931,9 @@ static void vk_tex_view_drop_all(vkimg_t *im);
 // not confirmed draws or clears; it flags candidate aliases for investigation, not proof that the guest memory was written.
 static uint64_t g_wseq;
 static void alias_link(vkimg_t *im) {
-    for (uint32_t i = 0; i < g_by_key.cap; i++) {
-        vkimg_t *o = g_by_key.vals[i]; if (!o || o == im || o->pool != im->pool || o->off >= im->off + im->size || im->off >= o->off + o->size) continue;
+    const imgpool *p = nvn_hm_get(&g_pool_imgs, &im->pool);
+    for (uint32_t i = 0; p && i < p->n; i++) {
+        vkimg_t *o = p->v[i].im; if (o == im || p->v[i].off >= im->off + im->size || im->off >= p->v[i].end) continue;
         if (im->novl < 8 && o->novl < 8) { im->ovl[im->novl++] = o; o->ovl[o->novl++] = im; }
     }
 }
@@ -905,14 +957,15 @@ extern uint64_t g_tex_frame;   // presents so far, for the packaged textures' la
 enum { EVICT_KEEP = 60 };
 static uint64_t g_img_n, g_img_bytes, g_img_evicted;   // live images and their bytes, images evicted so far (vk_tex_sweep's line)
 static void img_drop(vkimg_t *im) { if (im->bc_draw) { vkimg_t *d = im->bc_draw; vk_lrz_forget(d); vk_tex_view_drop_all(d); if (d->sub) vk_defer_free_image_sub(d->img, d->sub); else vk_defer_free_image(d->img, d->mem); free(d->bc_tex); free(d); }
-    vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->gpu_bytes ? im->gpu_bytes : (im->size > 0 ? (uint64_t)im->size : 0); alias_unlink(im); vk_tex_view_drop_all(im); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
+    vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->gpu_bytes ? im->gpu_bytes : (im->size > 0 ? (uint64_t)im->size : 0); imgpool_del(im); alias_unlink(im); vk_tex_view_drop_all(im); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
 static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
     akey ks[64]; int n = 0;
-    for (uint32_t i = 0; i < g_by_key.cap && n < 64; i++) {
-        vkimg_t *o = g_by_key.vals[i]; if (!o || o->pool != pool || o->off >= off + size || off >= o->off + o->size || g_tex_frame - o->used < EVICT_KEEP) continue;
-        memcpy(&ks[n++], g_by_key.keys + (size_t)i * g_by_key.klen, sizeof(akey));
+    const imgpool *p = nvn_hm_get(&g_pool_imgs, &pool);
+    for (uint32_t i = 0; p && i < p->n && n < 64; i++) {
+        if (p->v[i].off >= off + size || off >= p->v[i].end || g_tex_frame - p->v[i].im->used < EVICT_KEEP) continue;
+        memcpy(&ks[n++], &p->k[i], sizeof(akey));
     }
-    for (int j = 0; j < n; j++) { vkimg_t *o = nvn_hm_get(&g_by_key, &ks[j]); if (!o) continue; nvn_hm_del(&g_by_key, &ks[j]); img_drop(o); g_img_evicted++; }
+    for (int j = 0; j < n; j++) { vkimg_t *o = nvn_hm_del(&g_by_key, &ks[j]); if (!o) continue; img_drop(o); g_img_evicted++; }
 }
 static vkimg_t *vk_tex_(const tex_t *t);
 vkimg_t *vk_tex(const tex_t *t) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
@@ -937,7 +990,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
         im = img_new(t, vk_fmt(k.d.format)); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
         if (k.family) im->family_formats = texture_family_bit(t->d.format);
         im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += im->gpu_bytes ? im->gpu_bytes : t->L.size;
-        if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
+        if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); imgpool_add(im, &k); } else nvn_hm_put(&g_by_serial, &t->serial, im);
     }
     im->used = g_tex_frame; im->released = 0;
     pthread_mutex_unlock(&g_img_mu);
@@ -1021,24 +1074,24 @@ void vk_tex_sweep(void) {
         akey rks[1024]; int nrk = 0;
         for (uint32_t i = 0; i < g_by_key.cap && nrk < 1024; i++) {
             vkimg_t *im = g_by_key.vals[i];
-            if (!im || !im->released || g_tex_frame <= im->used || g_tex_frame - im->used < rel_idle) continue;
+            if (!im || !im->released || !im->packaged || im->gpu_w || im->wseq || im->novl || g_tex_frame <= im->used || g_tex_frame - im->used < rel_idle) continue;
             memcpy(&rks[nrk++], g_by_key.keys + (size_t)i * g_by_key.klen, sizeof(akey));
         }
         for (int i = 0; i < nrk; i++) {
             vkimg_t *o = nvn_hm_get(&g_by_key, &rks[i]);
-            if (!o || !o->released) continue;
+            if (!o || !o->released || !o->packaged || o->gpu_w || o->wseq || o->novl) continue;
             uint64_t sz = o->gpu_bytes ? o->gpu_bytes : (o->size > 0 ? (uint64_t)o->size : 0);
             nvn_hm_del(&g_by_key, &rks[i]); img_drop(o); g_img_evicted++; rel_ev++; rel_bytes += sz;
         }
         uint64_t rss[256]; int nrs = 0;
         for (uint32_t i = 0; i < g_by_serial.cap && nrs < 256; i++) {
             vkimg_t *im = g_by_serial.vals[i];
-            if (!im || !im->released || g_tex_frame <= im->used || g_tex_frame - im->used < rel_idle) continue;
+            if (!im || !im->released || !im->packaged || im->gpu_w || im->wseq || im->novl || g_tex_frame <= im->used || g_tex_frame - im->used < rel_idle) continue;
             memcpy(&rss[nrs++], g_by_serial.keys + (size_t)i * g_by_serial.klen, sizeof(uint64_t));
         }
         for (int i = 0; i < nrs; i++) {
             vkimg_t *o = nvn_hm_get(&g_by_serial, &rss[i]);
-            if (!o || !o->released) continue;
+            if (!o || !o->released || !o->packaged || o->gpu_w || o->wseq || o->novl) continue;
             uint64_t sz = o->gpu_bytes ? o->gpu_bytes : (o->size > 0 ? (uint64_t)o->size : 0);
             nvn_hm_del(&g_by_serial, &rss[i]); img_drop(o); g_img_evicted++; rel_ev++; rel_bytes += sz;
         }
@@ -1088,14 +1141,9 @@ void vk_tex_sweep(void) {
 // under the lock the replay's texture lookups take, for each of the pools Pokémon Scarlet drops while a capture loads
 void vk_tex_drop_pool(const void *pool) {   // the pool is finalized: its textures' images go once the GPU is done with them
     pthread_mutex_lock(&g_img_mu);
-    for (int n = 64; n == 64;) {
-        akey ks[64]; n = 0;
-        for (uint32_t i = 0; i < g_by_key.cap && n < 64; i++) {
-            if (!g_by_key.vals[i]) continue;
-            memcpy(&ks[n], g_by_key.keys + (size_t)i * g_by_key.klen, sizeof ks[n]);
-            if (ks[n].pool == (uint64_t)(uintptr_t)pool) n++;
-        }
-        for (int j = 0; j < n; j++) { vkimg_t *im = nvn_hm_get(&g_by_key, &ks[j]); if (!im) continue; nvn_hm_del(&g_by_key, &ks[j]); img_drop(im); }
+    uint64_t key = (uint64_t)(uintptr_t)pool;
+    for (const imgpool *p; (p = nvn_hm_get(&g_pool_imgs, &key));) {
+        vkimg_t *im = p->v[p->n - 1].im; nvn_hm_del(&g_by_key, &p->k[p->n - 1]); img_drop(im);
     }
     pthread_mutex_unlock(&g_img_mu);
 }
@@ -1157,10 +1205,13 @@ static int mem_any(const uint8_t *p, uint64_t n) {   // whether any byte is non-
 // after the GPU wrote any overlapping image, even when this description is looked up for the first time.
 static int cpu_storage_gpu_written(const tex_t *t) {
     int written = 0;
+    uint64_t pk = (uint64_t)(uintptr_t)t->pool;
+    int64_t tend = t->off + (int64_t)t->L.size;
     pthread_mutex_lock(&g_img_mu);
-    for (uint32_t i = 0; i < g_by_key.cap; i++) {
-        const vkimg_t *im = g_by_key.vals[i];
-        if (im && im->gpu_w && im->pool == (uint64_t)(uintptr_t)t->pool && im->off < t->off + (int64_t)t->L.size && t->off < im->off + im->size) { written = 1; break; }
+    const imgpool *p = nvn_hm_get(&g_pool_imgs, &pk);
+    for (uint32_t i = 0; p && i < p->n; i++) {
+        const vkimg_t *im = p->v[i].im;
+        if (im->gpu_w && p->v[i].off < tend && t->off < p->v[i].end) { written = 1; break; }
     }
     pthread_mutex_unlock(&g_img_mu);
     return written;
@@ -1365,6 +1416,14 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
     uint32_t nlay = as_attachment && im->vtype == VK_IMAGE_VIEW_TYPE_3D ? (im->d >> lv0 ? im->d >> lv0 : 1) : im->layers;
     uint32_t ly0 = vw && vw->set_layers ? vw->min_layer : 0, nly = vw && vw->set_layers ? vw->nlayers : nlay - ly0;
     if (ly0 >= nlay) ly0 = nlay - 1; if (!nly || ly0 + nly > nlay) nly = nlay - ly0;
+    if (!as_attachment && im->pkg_sparse && im->pkg_mip_valid && lv0 < 32 && !(im->pkg_mip_valid & (1u << lv0))) {
+        uint32_t first = (uint32_t)__builtin_ctz(im->pkg_mip_valid);
+        if (first < im->levels && first > lv0) {
+            nlv = (nlv > (first - lv0)) ? (nlv - (first - lv0)) : 1u;
+            lv0 = first;
+            if (nlv > im->levels - lv0) nlv = im->levels - lv0;
+        }
+    }
     // A block-compressed image drawn into through an uncompressed view of its block size (the game compresses on the GPU: one texel a block). Breath of the Wild
     // makes its 32x32x32 BC4 noise this way, each depth slice of each level through an RGBA16UI view; on Adreno 830 with Turnip 26.2.3 the image read back as zeros
     // in every slice and level afterwards, and the shaders that dissolve Link in a teleport by that noise discarded every pixel at once. With the stand-in it

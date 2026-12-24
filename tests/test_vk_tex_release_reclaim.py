@@ -67,7 +67,7 @@ typedef struct { uint32_t flags, target, format, width, height, depth, samples; 
 typedef struct { uint64_t size; } tex_lay_t;
 typedef struct { uint32_t flags; } pool_t;
 typedef struct { uint64_t serial; uint32_t magic; int64_t off; pool_t *pool; void *mem; nvn_texdesc d; tex_lay_t L; int has_layout, has_pkg_data; } tex_t;
-typedef struct { uint64_t used; uint8_t released, family_formats, family_closed; int packaged, gpu_w, novl; uint64_t wseq, gpu_bytes; int64_t size; } vkimg_t;
+typedef struct { uint64_t pool, used; int64_t off; uint32_t pix; uint8_t released, family_formats, family_closed; int packaged, gpu_w, novl; uint64_t wseq, gpu_bytes; int64_t size; } vkimg_t;
 typedef struct { int kind; uint8_t depth, stencil; } vkfmt_t;
 typedef struct { uint32_t cap, klen; uint8_t *keys; void **vals; } nvn_hmap;
 
