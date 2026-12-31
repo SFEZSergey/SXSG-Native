@@ -628,6 +628,7 @@ static VkFormat srgb_twin(VkFormat f) {
     case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB; case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
     case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB; case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
     case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return VK_FORMAT_A8B8G8R8_SRGB_PACK32; case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+    case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK; case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
     default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -707,7 +708,16 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     if (im->samples > 1) ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     VkFormat fl[4] = {f->vk, srgb_twin(f->vk), 0, 0}; uint32_t nfl = fl[1] ? 2 : 1;
     VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, nfl, fl};
-    if (!f->compressed && V.has_img_fmt_list && (ubwc_mode() & (im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? 1 : 2))) {   // (a depth format has no twin: a list of itself, no MUTABLE_FORMAT)
+    if (f->hw_bc) {
+        // Transcoded BC -> ASTC/EAC images never use uncompressed or cross-class views.
+        // Drop EXTENDED_USAGE (and MUTABLE_FORMAT when there is no sRGB twin, e.g. EAC)
+        // and pass an explicit format list for ASTC UNORM/SRGB so Mali drivers do not
+        // fault in vkCmdCopyBufferToImage on unconstrained mutable compressed images.
+        im->fixed_fmt = 1; im->fmt2 = fl[1];
+        ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        if (nfl == 1) ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        else if (V.has_img_fmt_list) ci.pNext = &fli;
+    } else if (!f->compressed && V.has_img_fmt_list && (ubwc_mode() & (im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? 1 : 2))) {   // (a depth format has no twin: a list of itself, no MUTABLE_FORMAT)
         im->fixed_fmt = 1; im->fmt2 = fl[1]; ci.pNext = &fli;
         // a colour image flagged as an image may be stored into as integers (a shader declares r32ui over an RGBA8 texture, FINAL FANTASY TACTICS' UI composite:
         // tex_desc_for): with DM_VK_UBWC bit 4 (or bit 8 for 4-byte formats), its list takes the uint and the sint format of its texel size, which a storage view in them then may use
@@ -820,7 +830,8 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
               (const void *)tmem, (int)t->L.tileH * 100 + t->d.pkg_block_h, im->packaged > 1 ? " (again)" : ""); } }
     if (im->packaged < 100) im->packaged++;
     VkCommandBuffer cb = vk_upload_cmd();
-    if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
+    int use_tdst = f->hw_bc != 0;
+    if (!use_tdst && im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
     const uint8_t *mem = tmem; uint8_t *copy = NULL; uint64_t miss = 0; uint32_t old_valid = im->pkg_mip_valid;
     if ((im->pkg_sparse = is_sparse)) {   // through the page table (see above); its physical pages stay protected, so no sweep releases them (pkg_mem NULL)
         im->pkg_vgen = nvn_sparse_gen(); im->pkg_vseen = im->pkg_vgen; nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size); im->pkg_stamp = nvn_dirty_now(); im->pkg_seen = im->pkg_stamp;
@@ -845,6 +856,16 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     unsigned bw = f->bw ? f->bw : 1, bh = f->bh ? f->bh : 1, bpb = f->bpb;
     if (!bpb) { free(copy); VKRED_ONCE(12, "packaged texture format %#x has no block size", t->d.format); return; }
+    if (use_tdst) {
+        VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            im->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
+            VK_ACCESS_TRANSFER_WRITE_BIT, im->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->img,
+            {im->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+        vkCmdPipelineBarrier(cb, im->layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        im->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    }
     if (im->bc_half && im->orig_levels > im->bc_half) {
         for (unsigned lv = 0; lv < im->levels; lv++) {
             unsigned slv = lv + (unsigned)im->bc_half;
@@ -919,9 +940,18 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
                 if (owned) free(blocks);
             }   // (BC the device lacks or live button atlas swap)
             VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
-            vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+            vkCmdCopyBufferToImage(cb, sb, im->img, use_tdst ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL, 1, &r);
         }
         if (is_sparse && lv_mapped && lv < 32) im->pkg_mip_valid |= (1u << lv);
+    }
+    if (use_tdst) {
+        VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->img,
+            {im->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        im->layout = VK_IMAGE_LAYOUT_GENERAL;
     }
     if (is_sparse && im->pkg_mip_valid != old_valid && old_valid != 0) vk_tex_view_drop_all(im);
     free(copy);
@@ -950,7 +980,8 @@ static void btnimg_refresh_upload(vkimg_t *im, const vkfmt_t *f) {
     }
     if (!src) return;
     VkCommandBuffer cb = vk_upload_cmd();
-    if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
+    int use_tdst = f->hw_bc != 0;
+    if (!use_tdst && im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
     VkBuffer sb; VkDeviceSize so;
     uint32_t cw = sw, ch = sh;
     if (f->dec && im->bc_half) {
