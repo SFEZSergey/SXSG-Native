@@ -57,13 +57,16 @@ def decode_5trits_spec(T: int) -> tuple[int, int, int, int, int]:
     return t0, t1, t2, t3, t4
 
 
+ASTC_UNQ_TRIT4 = (
+      0, 255,  16, 239,  32, 223,  48, 207,  65, 190,  81, 174,  97, 158, 113, 142,
+      5, 250,  21, 234,  38, 217,  54, 201,  70, 185,  86, 169, 103, 152, 119, 136,
+     11, 244,  27, 228,  43, 212,  59, 196,  76, 179,  92, 163, 108, 147, 124, 131,
+)
+
+
 def unquant_bise_trit4(t: int, m: int) -> int:
-    # Khronos ASTC spec unquantization for range 0..47 (trit + 4 bits):
-    # A = (m&1) ? 0x1FF : 0; B = {m[3:1], 0, m[3:1], 0, 0}? Using exact spec formula:
-    # For b=4, C=10: A = (m&1)?511:0, B = (b3<<8)|(b2<<7)|(b1<<6)|(b3<<3)|(b2<<2)|(b1<<1)?
-    # Exact Khronos table for range 0..47: round(q * 255 / 47) within +-1
-    q = (t << 4) | m
-    return (q * 255 + 23) // 47
+    # Exact Khronos ASTC spec Table C.2.15 unquantization for range 0..47 (1 trit + 4 bits).
+    return ASTC_UNQ_TRIT4[(t << 4) | m]
 
 
 def decode_bc1_ref(block: bytes, is_rgba: bool) -> list[tuple[int, int, int, int]]:
@@ -330,6 +333,7 @@ int main(void) {{
     def test_bc4_to_eac_r11_unorm_and_snorm(self):
         cases = [
             (4, struct.pack("<BB6s", 128, 128, b"\x00" * 6)),                                 # constant UNORM
+            (4, struct.pack("<BB6s", 131, 125, bytes([0x88, 0x46, 0x12, 0xFA, 0x3C, 0x91]))), # smooth normal map UNORM
             (4, struct.pack("<BB6s", 220, 40, bytes([0x88, 0x46, 0x12, 0xFA, 0x3C, 0x91]))),  # gradient UNORM
             (4, struct.pack("<BB6s", 255, 0, bytes([0x07, 0xE0, 0x70, 0x0F, 0x11, 0x22]))),   # full range UNORM
             (5, struct.pack("<bb6s", 0, 0, b"\x00" * 6)),                                     # constant SNORM

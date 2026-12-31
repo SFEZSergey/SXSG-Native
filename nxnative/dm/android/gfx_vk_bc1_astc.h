@@ -214,15 +214,43 @@ static inline void vk_bc3_block_to_astc4x4(const uint8_t src[16], uint8_t dst[16
     uint32_t g1 = (c1 >> 5) & 63u;  g1 = (g1 << 2) | (g1 >> 4);
     uint32_t b1 = c1 & 31u;         b1 = (b1 << 3) | (b1 >> 2);
 
-    // Quantize to 0..47 first so the blue-contraction check (q1+q3+q5 >= q0+q2+q4) matches post-quantization values.
+    // Khronos ASTC spec Table C.2.15 (QUANT_48 = 1 trit + 4 bits, range 0..47):
+    // Hardware unquantization uses bit-inversion on odd m (m & 1), so scrambled BISE
+    // index q = (trit << 4) | m is non-monotonic (e.g. q=1 decodes to 255, not 5).
+    static const uint8_t astc_unq47[48] = {
+          0, 255,  16, 239,  32, 223,  48, 207,  65, 190,  81, 174,  97, 158, 113, 142,
+          5, 250,  21, 234,  38, 217,  54, 201,  70, 185,  86, 169, 103, 152, 119, 136,
+         11, 244,  27, 228,  43, 212,  59, 196,  76, 179,  92, 163, 108, 147, 124, 131
+    };
+    static const uint8_t astc_q47[256] = {
+          0,   0,   0,  16,  16,  16,  16,  16,  32,  32,  32,  32,  32,  32,   2,   2,
+          2,   2,   2,  18,  18,  18,  18,  18,  34,  34,  34,  34,  34,  34,   4,   4,
+          4,   4,   4,  20,  20,  20,  20,  20,  20,  36,  36,  36,  36,  36,   6,   6,
+          6,   6,   6,  22,  22,  22,  22,  22,  22,  38,  38,  38,  38,  38,  38,   8,
+          8,   8,   8,   8,  24,  24,  24,  24,  24,  40,  40,  40,  40,  40,  40,  10,
+         10,  10,  10,  10,  26,  26,  26,  26,  26,  42,  42,  42,  42,  42,  42,  12,
+         12,  12,  12,  12,  28,  28,  28,  28,  28,  28,  44,  44,  44,  44,  44,  14,
+         14,  14,  14,  14,  30,  30,  30,  30,  30,  30,  46,  46,  46,  46,  46,  46,
+         47,  47,  47,  47,  47,  47,  31,  31,  31,  31,  31,  31,  15,  15,  15,  15,
+         15,  45,  45,  45,  45,  45,  29,  29,  29,  29,  29,  29,  13,  13,  13,  13,
+         13,  43,  43,  43,  43,  43,  43,  27,  27,  27,  27,  27,  11,  11,  11,  11,
+         11,  41,  41,  41,  41,  41,  41,  25,  25,  25,  25,  25,   9,   9,   9,   9,
+          9,  39,  39,  39,  39,  39,  39,  23,  23,  23,  23,  23,  23,   7,   7,   7,
+          7,   7,  37,  37,  37,  37,  37,  21,  21,  21,  21,  21,  21,   5,   5,   5,
+          5,   5,  35,  35,  35,  35,  35,  35,  19,  19,  19,  19,  19,   3,   3,   3,
+          3,   3,  33,  33,  33,  33,  33,  33,  17,  17,  17,  17,  17,   1,   1,   1
+    };
+
+    // Quantize to scrambled BISE 0..47 first, then check blue-contraction on unquantized values.
     uint32_t q[8];
-    q[0] = (r0 * 47u + 127u) / 255u; q[1] = (r1 * 47u + 127u) / 255u;
-    q[2] = (g0 * 47u + 127u) / 255u; q[3] = (g1 * 47u + 127u) / 255u;
-    q[4] = (b0 * 47u + 127u) / 255u; q[5] = (b1 * 47u + 127u) / 255u;
-    q[6] = (amin * 47u + 127u) / 255u; q[7] = (amax * 47u + 127u) / 255u;
+    q[0] = astc_q47[r0];   q[1] = astc_q47[r1];
+    q[2] = astc_q47[g0];   q[3] = astc_q47[g1];
+    q[4] = astc_q47[b0];   q[5] = astc_q47[b1];
+    q[6] = astc_q47[amin]; q[7] = astc_q47[amax];
 
     int swapped = 0;
-    if (q[1] + q[3] + q[5] < q[0] + q[2] + q[4]) {
+    if ((uint32_t)astc_unq47[q[1]] + astc_unq47[q[3]] + astc_unq47[q[5]] <
+        (uint32_t)astc_unq47[q[0]] + astc_unq47[q[2]] + astc_unq47[q[4]]) {
         uint32_t t;
         t = q[0]; q[0] = q[1]; q[1] = t;
         t = q[2]; q[2] = q[3]; q[3] = t;
@@ -335,47 +363,78 @@ static inline void vk_bc4_block_to_eac_r11(int is_signed, const uint8_t src[8], 
         uint8_t base = is_signed ? (uint8_t)(int8_t)lo : (uint8_t)lo;
         word = ((uint64_t)base << 56) | (13ull << 48) | 0x924924924924ull; // 16 x (4 = 0b100)
     } else {
-        // Table 15: {-3,-5,-7,-9, 2,4,6,8} (span 17, near-uniform); Table 1: {-3,-7,-10,-13, 2,6,9,12} (span 25, full 0..255).
-        static const int8_t tab15[8] = {-3, -5, -7, -9, 2, 4, 6, 8};
-        static const int8_t tab1[8]  = {-3, -7, -10, -13, 2, 6, 9, 12};
-        int32_t range = hi - lo;
-        int use_t1 = range > 238;
-        const int8_t *tab = use_t1 ? tab1 : tab15;
-        uint32_t t_idx = use_t1 ? 1u : 15u;
-        int32_t span = use_t1 ? 25 : 17;
-        int32_t mult = (range + (span >> 1)) / span;
-        if (mult < 1) mult = 1;
-        if (mult > 15) mult = 15;
-        int32_t base_i = (lo + hi + mult) >> 1;
+        // Evaluate 3 complementary EAC modifier tables (tab13: fine step-1 with exact 0 for smooth normal maps;
+        // tab15: near-uniform span 17; tab1: wide span 25 for full 0..255) and pick lowest L1 error on the block.
+        static const int8_t tabs[3][8] = {
+            {-1, -2, -3, -10, 0, 1, 2, 9},      // table 13: exact 0 and +-1..3 for smooth gradients/normals
+            {-3, -5, -7, -9,  2, 4, 6, 8},      // table 15: uniform mid-range
+            {-3, -7, -10, -13, 2, 6, 9, 12},    // table 1: full dynamic range
+        };
+        static const uint8_t tab_ids[3] = {13u, 15u, 1u};
+        static const int32_t tab_spans[3] = {6, 17, 25};
+        static const int32_t tab_bias[3] = {0, 1, 1};
         int32_t bmin = is_signed ? -127 : 0, bmax = is_signed ? 127 : 255;
-        if (base_i < bmin) base_i = bmin;
-        if (base_i > bmax) base_i = bmax;
+        int32_t range = hi - lo;
 
-        int32_t cand[8];
-        for (int j = 0; j < 8; j++) {
-            int32_t c = base_i + (int32_t)tab[j] * mult;
-            if (c < bmin) c = bmin;
-            if (c > bmax) c = bmax;
-            cand[j] = c;
-        }
-        uint8_t lut[8];
-        for (int k = 0; k < 8; k++) {
-            int32_t target = pal[k], best_d = 10000;
-            uint8_t best_j = 0;
-            for (int j = 0; j < 8; j++) {
-                int32_t d = target - cand[j];
-                if (d < 0) d = -d;
-                if (d < best_d) { best_d = d; best_j = (uint8_t)j; }
+        // Histogram of the 8 BC4 palette indices in this 4x4 block (weights each palette entry by pixel count).
+        uint8_t cnt[8] = {0};
+        for (int i = 0; i < 16; i++) cnt[idx16[i]]++;
+
+        int32_t best_err = 0x7fffffff;
+        int32_t best_base = lo, best_mult = 1;
+        uint32_t best_tid = 15u;
+        uint8_t best_lut[8] = {0};
+
+        for (int ti = 0; ti < 3; ti++) {
+            const int8_t *tab = tabs[ti];
+            int32_t span = tab_spans[ti];
+            int32_t m0 = (range + (span >> 1)) / span;
+            if (m0 < 1) m0 = 1;
+            if (m0 > 15) m0 = 15;
+            // Try m0 (and for tab13 also m=1 when range <= 20 so smooth normals hit exact +-1..3 & +-10)
+            int32_t m_cands[2] = {m0, (ti == 0 && m0 > 1 && range <= 20) ? 1 : 0};
+            for (int mi = 0; mi < 2; mi++) {
+                int32_t mult = m_cands[mi];
+                if (!mult) continue;
+                int32_t base_i = (lo + hi + tab_bias[ti] * mult) >> 1;
+                if (base_i < bmin) base_i = bmin;
+                if (base_i > bmax) base_i = bmax;
+
+                int32_t cand[8];
+                for (int j = 0; j < 8; j++) {
+                    int32_t c = base_i + (int32_t)tab[j] * mult;
+                    if (c < bmin) c = bmin;
+                    if (c > bmax) c = bmax;
+                    cand[j] = c;
+                }
+                int32_t err = 0;
+                uint8_t lut[8];
+                for (int k = 0; k < 8; k++) {
+                    if (!cnt[k]) { lut[k] = 0; continue; }
+                    int32_t target = pal[k], bd = 10000;
+                    uint8_t bj = 0;
+                    for (int j = 0; j < 8; j++) {
+                        int32_t d = target - cand[j];
+                        if (d < 0) d = -d;
+                        if (d < bd) { bd = d; bj = (uint8_t)j; }
+                    }
+                    lut[k] = bj;
+                    err += bd * (int32_t)cnt[k];
+                }
+                if (err < best_err) {
+                    best_err = err; best_base = base_i; best_mult = mult; best_tid = tab_ids[ti];
+                    memcpy(best_lut, lut, 8);
+                    if (err == 0) goto eac_done;
+                }
             }
-            lut[k] = best_j;
         }
-
-        uint8_t base = is_signed ? (uint8_t)(int8_t)base_i : (uint8_t)base_i;
-        word = ((uint64_t)base << 56) | ((uint64_t)mult << 52) | ((uint64_t)t_idx << 48);
+    eac_done:;
+        uint8_t base = is_signed ? (uint8_t)(int8_t)best_base : (uint8_t)best_base;
+        word = ((uint64_t)base << 56) | ((uint64_t)best_mult << 52) | ((uint64_t)best_tid << 48);
         // EAC pixels are column-major (x*4 + y), MSB-first in bits 47..0.
         for (int y = 0; y < 4; y++) {
             for (int x = 0; x < 4; x++) {
-                uint64_t ei = lut[idx16[y * 4 + x]];
+                uint64_t ei = best_lut[idx16[y * 4 + x]];
                 word |= ei << (45 - 3 * (x * 4 + y));
             }
         }

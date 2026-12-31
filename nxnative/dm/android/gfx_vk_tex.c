@@ -329,8 +329,7 @@ static int bc45_eac_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("DM_VK_BC45_EAC");
-        // Opt-in only: EAC modifier quantization introduces normal-map banding on smooth character faces.
-        on = V.has_etc2 && (e && atoi(e) != 0);
+        on = V.has_etc2 && !(e && !atoi(e));
     }
     return on;
 }
