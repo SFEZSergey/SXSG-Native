@@ -1828,10 +1828,10 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
               (unsigned long long)d[0][0], (unsigned long long)d[0][1], (unsigned long long)d[0][2], (unsigned long long)d[0][3], (unsigned long long)d[0][4], (unsigned long long)d[0][5],
               (unsigned long long)d[1][0], (unsigned long long)d[1][1], (unsigned long long)d[1][2], (unsigned long long)d[1][3], (unsigned long long)d[1][4], (unsigned long long)d[1][5],
               (unsigned long long)d[2][0], (unsigned long long)d[2][1], (unsigned long long)d[2][2], (unsigned long long)d[2][3], (unsigned long long)d[2][4], (unsigned long long)d[2][5]); }
-        { extern uint64_t g_tbdr_stats[4]; static uint64_t prev[4]; uint64_t d[4], total = 0;
-          for (int k = 0; k < 4; k++) { uint64_t now = __atomic_load_n(&g_tbdr_stats[k], __ATOMIC_RELAXED); d[k] = now - prev[k]; prev[k] = now; total += d[k]; }
-          if (total) VKLOG("TBDR pass opts (last 600 presents): fast_clear %llu, dep_drop %llu, depth_store_none %llu, stencil_none %llu",
-                           (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2], (unsigned long long)d[3]); }
+        { extern uint64_t g_tbdr_stats[5]; static uint64_t prev[5]; uint64_t d[5], total = 0;
+          for (int k = 0; k < 5; k++) { uint64_t now = __atomic_load_n(&g_tbdr_stats[k], __ATOMIC_RELAXED); d[k] = now - prev[k]; prev[k] = now; total += d[k]; }
+          if (total) VKLOG("TBDR pass opts (last 600 presents): fast_clear %llu, dep_drop %llu, depth_store_none %llu, stencil_none %llu, col_none %llu",
+                           (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2], (unsigned long long)d[3], (unsigned long long)d[4]); }
         { extern uint64_t g_order_kept, g_order_ended; static uint64_t pk, pn;   // gfx_vk_exec.c g_order_keep
           if (g_order_kept + g_order_ended > pk + pn) VKLOG("order-only barriers per frame (last 600): %.1f kept inside their pass, %.1f ended it", (g_order_kept - pk) / 600.0, (g_order_ended - pn) / 600.0);
           pk = g_order_kept; pn = g_order_ended; }

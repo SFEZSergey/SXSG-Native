@@ -132,7 +132,22 @@ OSStatus AudioOutputUnitStart(AudioUnit u) {
     r = AAudioStreamBuilder_openStream(b, &u->st);
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK) { u->st = NULL; return r; }
-    __android_log_print(ANDROID_LOG_INFO, "dmhost", "AAudio requested device %d, opened device %d", u->requested_device, AAudioStream_getDeviceId(u->st));
+    int32_t perf = AAudioStream_getPerformanceMode(u->st);
+    int32_t burst = AAudioStream_getFramesPerBurst(u->st);
+    int32_t cap = AAudioStream_getBufferCapacityInFrames(u->st);
+    // Non-low-latency outputs (Bluetooth A2DP/BLE/SCO, normal AudioFlinger mixer) need extra
+    // buffering above the default minimum to absorb wireless jitter without crackling.
+    if (perf != AAUDIO_PERFORMANCE_MODE_LOW_LATENCY && burst > 0 && cap > 0) {
+        int32_t min_bt = (int32_t)(u->fmt.mSampleRate * 60.0 / 1000.0);
+        int32_t target = burst * 3;
+        if (target < min_bt) target = min_bt;
+        if (target > cap) target = cap;
+        AAudioStream_setBufferSizeInFrames(u->st, target);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "dmhost",
+        "AAudio requested device %d, opened device %d (perf %d, burst %d, buf %d/%d)",
+        u->requested_device, AAudioStream_getDeviceId(u->st), perf, burst,
+        AAudioStream_getBufferSizeInFrames(u->st), cap);
     // the device's own rate and channel count must be ours: AAudio converts when they differ (it reports the requested format back)
     r = AAudioStream_requestStart(u->st);
     if (r != AAUDIO_OK) { close_stream(u); return r; }

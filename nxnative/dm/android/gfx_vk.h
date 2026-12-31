@@ -108,8 +108,8 @@ uint64_t vk_fence_done(void);   // the highest submission fence the GPU has comp
 
 // ---- formats and textures (gfx_vk_tex.c) ----
 // dec: a BC format the device lacks, decoded on the CPU (gfx_vk_tex.c bc_decode) into vk, dbpp bytes a texel; bw, bh and bpb stay the guest's blocks
-typedef struct { VkFormat vk; VkComponentMapping swz; uint8_t kind; uint8_t depth, stencil, compressed, is_int, is_sint, bw, bh, bpb, dec, dbpp; } vkfmt_t;
-static inline int vk_bc_gpu_decodes(const vkfmt_t *f) { return f->dec >= 1 && f->dec <= 8; }   // BC1-BC5: blocks a pass drew decode on the GPU (gfx_vk_exec_passes.inc bc_decode_back)
+typedef struct { VkFormat vk; VkComponentMapping swz; uint8_t kind; uint8_t depth, stencil, compressed, is_int, is_sint, bw, bh, bpb, dec, dbpp, astc_bc; } vkfmt_t;
+static inline int vk_bc_gpu_decodes(const vkfmt_t *f) { return !f->astc_bc && f->dec >= 1 && f->dec <= 8; }   // BC1-BC5: blocks a pass drew decode on the GPU (gfx_vk_exec_passes.inc bc_decode_back)
 const vkfmt_t *vk_fmt(int nvn_format);   // NULL when the format has no Vulkan counterpart on this device
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst);   // (f->dec) gfx_vk_tex.c bc_decode
 enum { VK_BC_STRIP_ROWS = 32 };
@@ -131,7 +131,7 @@ struct vkimg {
     uint64_t pkg_stamp; const void *pkg_span; uint64_t pkg_seen;
     uint64_t pkg_hash;              // hash of the guest bytes it was last uploaded from: pages written around it with its own bytes unchanged keep what the GPU wrote (gfx_vk_tex.c vk_tex)
     const uint8_t *pkg_mem; size_t pkg_len; uint64_t pkg_used; int pkg_released;   // its storage, the present it was last drawn at, protection given up (vk_tex_sweep)
-    uint64_t pkg_vgen; int pkg_sparse;   // a texture of a sparse virtual pool (read through its page table, nvn_sparse_copy): the mapping generation at its upload
+    uint64_t pkg_vgen, pkg_vseen; int pkg_sparse;   // a texture of a sparse virtual pool (read through its page table, nvn_sparse_copy): the mapping generation at its upload and last check
     uint32_t pkg_mip_valid;         // bitmask of mip levels uploaded from mapped sparse pages (prevents zero-overwriting evicted mips)
     uint64_t used;                  // the present it was last looked up at (vk_tex: evict_overlaps)
     int looked;                     // looked up inside a submission once (vk_tex: its first use, when its content is decided; a lookup outside one records nothing)

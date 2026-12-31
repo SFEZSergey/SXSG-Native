@@ -307,14 +307,30 @@ static const fent FT[0x9D] = {
     [0x95] = F(VK_FORMAT_R5G6B5_UNORM_PACK16), FX(VK_FORMAT_A1R5G5B5_UNORM_PACK16), F(VK_FORMAT_A1R5G5B5_UNORM_PACK16), F(VK_FORMAT_R5G5B5A1_UNORM_PACK16),
     [0x99] = FX(VK_FORMAT_B8G8R8A8_UNORM), F(VK_FORMAT_B8G8R8A8_UNORM), FX(VK_FORMAT_B8G8R8A8_SRGB), F(VK_FORMAT_B8G8R8A8_SRGB),
 };
+#include "gfx_vk_bc1_astc.h"
 static vkfmt_t g_fmt[0x9D]; static uint8_t g_fmt_done[0x9D];
+static int bc1_astc_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_BC1_ASTC");
+        on = V.has_astc && !(e && !atoi(e));
+    }
+    return on;
+}
 // BC decoded on the CPU: what each BC format decodes into (dec 1 BC1 RGB, 2 BC1, 3 BC2, 4 BC3, 5 / 6 BC4 unsigned / signed, 7 / 8 BC5, 9 / 10 BC6H unsigned / signed, 11 BC7)
 static void bc_target(vkfmt_t *o) {
     int srgb = o->vk == VK_FORMAT_BC1_RGB_SRGB_BLOCK || o->vk == VK_FORMAT_BC1_RGBA_SRGB_BLOCK || o->vk == VK_FORMAT_BC2_SRGB_BLOCK || o->vk == VK_FORMAT_BC3_SRGB_BLOCK || o->vk == VK_FORMAT_BC7_SRGB_BLOCK;
     VkFormat rgba = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat astc = srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
     switch (o->vk) {
-    case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGB_SRGB_BLOCK: o->dec = 1; o->vk = rgba; o->dbpp = 4; break;
-    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: o->dec = 2; o->vk = rgba; o->dbpp = 4; break;
+    case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+        o->dec = 1;
+        if (bc1_astc_on()) { o->vk = astc; o->dbpp = 0; o->astc_bc = 1; } else { o->vk = rgba; o->dbpp = 4; }
+        break;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+        o->dec = 2;
+        if (bc1_astc_on()) { o->vk = astc; o->dbpp = 0; o->astc_bc = 1; } else { o->vk = rgba; o->dbpp = 4; }
+        break;
     case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK: o->dec = 3; o->vk = rgba; o->dbpp = 4; break;
     case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: o->dec = 4; o->vk = rgba; o->dbpp = 4; break;
     case VK_FORMAT_BC4_UNORM_BLOCK: o->dec = 5; o->vk = VK_FORMAT_R8_UNORM; o->dbpp = 1; break;
@@ -421,7 +437,7 @@ static int bc_cpu_half_on(void) {
     return on;
 }
 static int bc_half_eligible(const tex_t *t, const vkfmt_t *f) {
-    if (V.has_bc || !f || !f->dec || !bc_cpu_half_on()) return 0;
+    if (V.has_bc || !f || !f->dec || f->astc_bc || !bc_cpu_half_on()) return 0;
     const nvn_texdesc *d = &t->d;
     if (d->samples > 1 || d->target == NVN_TEXTURE_TARGET_BUFFER || d->target == NVN_TEXTURE_TARGET_3D) return 0;
     if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE)) return 0;
@@ -478,9 +494,10 @@ const vkfmt_t *vk_fmt(int f) {
             o->is_int = e.kind == K_INT || e.kind == K_SINT; o->is_sint = e.kind == K_SINT; o->kind = 1;
             o->swz = (VkComponentMapping){VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, e.noalpha ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_IDENTITY};
             if (o->compressed && o->vk >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && o->vk <= VK_FORMAT_BC7_SRGB_BLOCK && !V.has_bc) {
-                // no BC on the device (the Adreno 618 / 619 drivers of 2021, 512.530): an uncompressed image the CPU decodes into (bc_decode), 4 to 8 times the memory
-                VkFormat bc = o->vk; bc_target(o); o->compressed = 0;
-                VKLOG("texture format %#x (VkFormat %d): the device has no BC textures, decoded on the CPU into VkFormat %d", f, bc, o->vk);
+                // no BC on the device: transcode BC1 to hardware ASTC 4x4 where supported (1 B/px, full res), else decode on the CPU
+                VkFormat bc = o->vk; bc_target(o); o->compressed = o->astc_bc ? 1 : 0;
+                VKLOG("texture format %#x (VkFormat %d): the device has no BC textures, %s into VkFormat %d",
+                      f, bc, o->astc_bc ? "transcoded to ASTC 4x4" : "decoded on the CPU", o->vk);
             }
             if (o->vk >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && o->vk <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && !V.has_astc) {
                 o->kind = 0;   // said once per format: these textures went missing with nothing in the log
@@ -650,7 +667,7 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL,
         // a square single-sample 2D array with at least six layers too: shaders read one as a cube (Pokémon Legends: Arceus's reflection probes; the view was refused by the validation layer without the flag)
         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | (d->target == 8 || d->target == 9 || (d->target != 0 && d->target != 2 && d->target != 3 && im->layers >= 6 && im->w == im->h && im->samples <= 1) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0) |
-        (d->target == 2 ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0) | (f->compressed ? VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT : 0),
+        (d->target == 2 ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0) | (f->compressed && !f->dec ? VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT : 0),
         d->target == 2 ? VK_IMAGE_TYPE_3D : d->target == 0 || d->target == 3 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, f->vk,
         {im->w, im->h, im->d}, im->levels, im->layers, (VkSampleCountFlagBits)im->samples, VK_IMAGE_TILING_OPTIMAL, u, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
     if (im->samples > 1) ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
@@ -756,7 +773,7 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
     const uint8_t *mem = tmem; uint8_t *copy = NULL; uint64_t miss = 0; uint32_t old_valid = im->pkg_mip_valid;
     if ((im->pkg_sparse = is_sparse)) {   // through the page table (see above); its physical pages stay protected, so no sweep releases them (pkg_mem NULL)
-        im->pkg_vgen = nvn_sparse_gen(); nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size); im->pkg_stamp = nvn_dirty_now(); im->pkg_seen = im->pkg_stamp;
+        im->pkg_vgen = nvn_sparse_gen(); im->pkg_vseen = im->pkg_vgen; nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size); im->pkg_stamp = nvn_dirty_now(); im->pkg_seen = im->pkg_stamp;
         im->pkg_span = NULL; im->pkg_mem = NULL; im->pkg_len = 0; im->pkg_released = 0;
         if (!(copy = malloc(t->L.size))) return;
         miss = nvn_sparse_copy(t->pool, copy, (uint64_t)(uintptr_t)tmem, t->L.size); mem = copy;
@@ -845,7 +862,8 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
             } else if (nvn_deswizzle(&t->d, lv, ly, mem, dst, pitch)) { free(blocks); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
             if (need_btnimg) maybe_swap_shadow_btnimg(im, t, lv, ly, slab, blocks);
             if (blocks) {
-                if (f->dec) { dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so); bc_decode(f, blocks, pitch, w, h, z, dst); }
+                if (f->astc_bc) { dst = vk_scratch((size_t)bx * by * z * 16u, 16, &sb, &so); vk_bc1_to_astc4x4_slices(f->dec == 2, blocks, pitch, pitch * by, w, h, z, dst); }
+                else if (f->dec) { dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so); bc_decode(f, blocks, pitch, w, h, z, dst); }
                 else { dst = vk_scratch(slab, 16, &sb, &so); memcpy(dst, blocks, slab); }
                 free(blocks);
             }   // (BC the device lacks or live button atlas swap)
@@ -1008,7 +1026,13 @@ static vkimg_t *vk_tex_(const tex_t *t) {
         else if (im->is_shadow_btnimg && im->btnimg_gen != atomic_load(&g_pad_btnimg_gen)) { pkg_upload(im, t, f); }
         else {
             uint64_t now = nvn_dirty_now();
-            if (im->pkg_sparse) { if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f); }   // mapped or written since
+            if (im->pkg_sparse) {
+                uint64_t vg = nvn_sparse_gen();
+                if (now != im->pkg_seen || vg != im->pkg_vseen) {
+                    if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f);
+                    else im->pkg_vseen = vg;
+                }
+            }   // mapped or written since
             else if (now != im->pkg_seen && nvn_dirty_since_span(im->pkg_span, tmem, t->L.size, im->pkg_stamp)) {   // pages written since the upload
                 // The GPU wrote the image since (a compute shader's image stores, a copy, a render) and its storage still holds the bytes of the upload: the writes were around
                 // it on shared pages, and an upload would put the CPU's bytes over the GPU's. Monster Hunter Rise's spot light profiles (512x1x64 R16F, written by a compute
@@ -1018,7 +1042,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
                     static int nl; if (nl++ < 16) VKLOG("texture %ux%u nvn format %#x at %p: its pages were written, its bytes are as uploaded and the GPU wrote it: kept", t->d.width, t->d.height, t->d.format, (const void *)tmem); }
                 else pkg_upload(im, t, f);
             }
-            im->pkg_seen = now;
+            if (now > im->pkg_seen) im->pkg_seen = now;
         }
     } else if (first) vk_tex_prepare(vk_upload_cmd(), im);
     if (im->is_shadow_btnimg && !im->packaged && im->btnimg_gen != atomic_load(&g_pad_btnimg_gen))

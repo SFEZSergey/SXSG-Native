@@ -183,7 +183,9 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
     int tvc_ok = g_tvc[ck].gen == gtex && g_tvc[ck].tid == tid && g_tvc[ck].dim == b->dim && g_tvc[ck].arr == (b->flags & 1) && g_tvc[ck].sc == sc &&
         (g_tvc[ck].epoch == g_set_epoch ||
          (g_persist_desc && g_tvc[ck].persist && g_tvc[ck].vdrop == vdrop &&
-          (g_tvc[ck].persist == 1 || (g_tvc[ck].dirty == dnow && g_tvc[ck].pkg_rel == prel && g_tvc[ck].vgen == vgen))));
+          (g_tvc[ck].persist == 1 ||
+           (g_tvc[ck].dirty == dnow && g_tvc[ck].pkg_rel == prel &&
+            (g_tvc[ck].persist != 3 || g_tvc[ck].vgen == vgen)))));
     if (tid && g_var_now != 3 && !g_tracing && !logfs && tvc_ok) {
         vkimg_t *im = g_tvc[ck].im;
         ii->imageView = g_tvc[ck].v;
@@ -243,7 +245,7 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
         if (ii->imageView) {
             num = view_num(t, v);
             if (im && !im->lin_mem && !im->novl && !(im->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)))
-                pk = (im->packaged || im->pkg_sparse) ? 2 : 1;
+                pk = im->pkg_sparse ? 3 : im->packaged ? 2 : 1;
             g_tvc[ck].epoch = g_set_epoch; g_tvc[ck].gen = gtex; g_tvc[ck].vdrop = vdrop; g_tvc[ck].dirty = dnow; g_tvc[ck].pkg_rel = prel; g_tvc[ck].vgen = vgen;
             g_tvc[ck].tid = tid; g_tvc[ck].dim = b->dim; g_tvc[ck].arr = b->flags & 1; g_tvc[ck].v = ii->imageView; g_tvc[ck].im = im;
             g_tvc[ck].num = num; g_tvc[ck].sc = sc; g_tvc[ck].unclamped = (uint8_t)u; g_tvc[ck].persist = (uint8_t)pk;
@@ -532,7 +534,7 @@ typedef struct {
     uint64_t h, um, im, cgen[MEMO_CB], sgen[MEMO_SB];
     uint64_t img_w0_mask, img_stor_mask;
     uint32_t pool, binst, dofs[96];
-    uint8_t persist, has_pkg, has_drv0, drv0_pos, ncb, nsb, nrefs, nimgs;
+    uint8_t persist, has_pkg, has_sparse, has_drv0, drv0_pos, ncb, nsb, nrefs, nimgs;
     uint8_t ci[MEMO_CB], cpos[MEMO_CB], si[MEMO_SB], spos[MEMO_SB];
     VkBuffer drv0_buf;
     VkDescriptorBufferInfo cd[MEMO_CB], sd[MEMO_SB];
@@ -602,7 +604,8 @@ static int set_memo_get(int st, vkshader_t *s, uint32_t *dofs, int *bk_out, int 
         if (m->s != s || m->tex != gtex || m->samp != gsamp || m->pool != gpool || m->binst != g_draw_binst) continue;
         if (m->persist) {
             if (!g_persist_desc || !g_pset_safe || m->pset_gen != g_pset_gen || m->vdrop != vdrop) continue;
-            if (m->has_pkg && (m->dirty != dnow || m->pkg_rel != prel || m->vgen != vgen)) continue;
+            if (m->has_pkg && (m->dirty != dnow || m->pkg_rel != prel)) continue;
+            if (m->has_sparse && (m->dirty != dnow || m->pkg_rel != prel || m->vgen != vgen)) continue;
         } else {
             if (m->epoch != g_set_epoch) continue;
         }
@@ -727,7 +730,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
     VkWriteDescriptorSet w[96]; VkDescriptorBufferInfo bi[96]; VkDescriptorImageInfo ii[96 * 4]; VkBufferView bv[128]; uint32_t nw = 0, nii = 0, nbv = 0;
     int ncb = 0, nsb = 0; uint8_t mci[MEMO_CB], msi[MEMO_SB]; VkDescriptorBufferInfo mcd[MEMO_CB], msd[MEMO_SB];   // the dynamic/constant buffers, for the memo
     int persist_ok = g_persist_desc && !g_fb_src_im && g_pset_safe && st < 3 && !indirect_c0 && !g_tracing && !g_var_now && !g_x_nosetc && !g_x_nodrvc && g_td_off < 0;
-    int has_pkg = 0, has_drv0 = 0, drv0_bi = -1, used_pdrv = 0, nrefs = 0, nimgs = 0; uint64_t img_w0_mask = 0, img_stor_mask = 0;
+    int has_pkg = 0, has_sparse = 0, has_drv0 = 0, drv0_bi = -1, used_pdrv = 0, nrefs = 0, nimgs = 0; uint64_t img_w0_mask = 0, img_stor_mask = 0;
     VkBuffer drv0_buf = VK_NULL_HANDLE;
     uint8_t mrkind[MEMO_REFS]; uint16_t mrslot[MEMO_REFS]; uint64_t mrval[MEMO_REFS], mrsseq[MEMO_REFS]; vkimg_t *mimgs[MEMO_REFS];
     g_num_um = g_num_im = 0;
@@ -787,7 +790,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
                 vkimg_t *im = NULL; int pk = 0;
                 int num = tex_desc_for(st, b, h, &ii[nii + k], 0, &im, &pk);
                 if (num && i < 64) { if (num == 1) g_num_um |= 1ull << i; else g_num_im |= 1ull << i; }
-                if (pk == 0) persist_ok = 0; else if (pk == 2) has_pkg = 1;
+                if (pk == 0) persist_ok = 0; else if (pk == 2) has_pkg = 1; else if (pk == 3) { has_pkg = 1; has_sparse = 1; }
                 if (b->kind == RK_TEX && cnt == 1) {
                     if (nrefs < MEMO_REFS) { mrkind[nrefs] = REF_TEX_SLOT; mrslot[nrefs] = (uint16_t)(unsigned)b->reg; mrval[nrefs] = h; mrsseq[nrefs++] = g_tex_sseq; }
                     if (b->samp == RS_SLOT && nrefs < MEMO_REFS) {
@@ -854,7 +857,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
             uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? S.img[st][b->reg] : 0) : mem_handle(ubo_word(st, b->reg, b->off));
             vkimg_t *im = NULL; int pk = 0;
             tex_desc_for(st, b, h, &ii[nii], 1, &im, &pk); wr->pImageInfo = &ii[nii++]; wr->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; nw++;
-            if (b->kind != RK_IMG || pk == 0) persist_ok = 0; else if (pk == 2) has_pkg = 1;
+            if (b->kind != RK_IMG || pk == 0) persist_ok = 0; else if (pk == 2) has_pkg = 1; else if (pk == 3) { has_pkg = 1; has_sparse = 1; }
             if (b->kind == RK_IMG && b->reg >= 0 && b->reg < 32) {
                 if (nrefs < MEMO_REFS) { mrkind[nrefs] = REF_IMG_SLOT; mrslot[nrefs] = (uint16_t)b->reg; mrval[nrefs] = h; mrsseq[nrefs++] = 0; }
                 if (nimgs < MEMO_REFS) {
@@ -979,7 +982,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
         m->h = h; m->um = g_num_um; m->im = g_num_im; m->set = set;
         g_smemo_last[st][bk] = (uint8_t)slot;
         m->persist = (uint8_t)(persist_ok && used_persist && set != VK_NULL_HANDLE);
-        m->has_pkg = (uint8_t)has_pkg; m->has_drv0 = (uint8_t)has_drv0; m->drv0_buf = drv0_buf;
+        m->has_pkg = (uint8_t)has_pkg; m->has_sparse = (uint8_t)has_sparse; m->has_drv0 = (uint8_t)has_drv0; m->drv0_buf = drv0_buf;
         m->drv0_pos = 0xff; if (drv0_bi >= 0) for (int j = 0; j < nd; j++) if (dp[j].i == drv0_bi) m->drv0_pos = (uint8_t)j;
         m->img_w0_mask = img_w0_mask; m->img_stor_mask = img_stor_mask;
         m->nrefs = (uint8_t)nrefs; m->nimgs = (uint8_t)nimgs;

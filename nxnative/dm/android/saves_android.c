@@ -30,7 +30,9 @@ static char g_dir[600], g_save[600], g_dev[620];   // saves/, the save, the devi
 
 static int is_dir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
 static int has_entries(const char *p) {
-    DIR *d = opendir(p); struct dirent *e; int n = 0; if (!d) return 0;
+    DIR *d = opendir(p);
+    if (!d && errno == EACCES) { chmod(p, 0770); d = opendir(p); }
+    struct dirent *e; int n = 0; if (!d) return 0;
     while (!n && (e = readdir(d))) n = strcmp(e->d_name, ".") && strcmp(e->d_name, "..");
     closedir(d); return n;
 }
@@ -43,13 +45,16 @@ static void rm_tree(const char *p) {
         rmdir(p);
     } else unlink(p);
 }
-static int copy_file(const char *src, const char *dst) {
-    int in = open(src, O_RDONLY | O_CLOEXEC); if (in < 0) return -errno;
+static int copy_file(const char *src, const char *dst, int *src_err) {
+    if (src_err) *src_err = 0;
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0 && errno == EACCES) { chmod(src, 0660); in = open(src, O_RDONLY | O_CLOEXEC); }
+    if (in < 0) { if (src_err) *src_err = 1; return -errno; }
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0660);   // (EEXIST: two names that differ only by case, on the case-insensitive external storage)
     if (out < 0) { int e = errno; close(in); return -e; }
     char buf[1 << 16]; ssize_t n; int r = 0;
     while (!r && (n = read(in, buf, sizeof buf)) > 0) for (ssize_t o = 0; o < n && !r;) { ssize_t w = write(out, buf + o, (size_t)(n - o)); if (w < 0) r = -errno; else o += w; }
-    if (!r && n < 0) r = -errno;
+    if (!r && n < 0) { r = -errno; if (src_err) *src_err = 1; }
     if (!r && fsync(out)) r = -errno;
     close(in); if (close(out) && !r) r = -errno;
     return r;
@@ -57,14 +62,20 @@ static int copy_file(const char *src, const char *dst) {
 // src's tree into dst (made here: it must not exist); *files and *bytes add up what was copied; the first failure's -errno, its path in err
 static int copy_tree(const char *src, const char *dst, long *files, long long *bytes, char *err, int ecap) {
     if (mkdir(dst, 0770) && errno != EEXIST) { int e = errno; snprintf(err, (size_t)ecap, "%s", dst); return -e; }
-    DIR *d = opendir(src); if (!d) { int e = errno; snprintf(err, (size_t)ecap, "%s", src); return -e; }
+    DIR *d = opendir(src);
+    if (!d && errno == EACCES) { chmod(src, 0770); d = opendir(src); }
+    if (!d) { int e = errno; snprintf(err, (size_t)ecap, "%s", src); return -e; }
     struct dirent *e; int r = 0;
     while (!r && (e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         char a[1200], b[1200]; struct stat st; snprintf(a, sizeof a, "%s/%s", src, e->d_name); snprintf(b, sizeof b, "%s/%s", dst, e->d_name);
         if (lstat(a, &st)) { r = -errno; snprintf(err, (size_t)ecap, "%s", a); }
         else if (S_ISDIR(st.st_mode)) r = copy_tree(a, b, files, bytes, err, ecap);
-        else if (S_ISREG(st.st_mode)) { if ((r = copy_file(a, b))) snprintf(err, (size_t)ecap, "%s", b); else { ++*files; *bytes += st.st_size; } }
+        else if (S_ISREG(st.st_mode)) {
+            int src_err = 0;
+            if ((r = copy_file(a, b, &src_err))) snprintf(err, (size_t)ecap, "%s", src_err ? a : b);
+            else { ++*files; *bytes += st.st_size; }
+        }
     }
     closedir(d); return r;
 }
