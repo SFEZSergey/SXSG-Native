@@ -1053,7 +1053,7 @@ static void spv_fp16_op_range(uint32_t op, uint32_t n, uint32_t *lo, uint32_t *h
 }
 static uint32_t *spv_fp16_relax_ex(uint32_t *w, uint32_t *nw_io, int is_cs) {
     static int on = -1, on_cs = -1;
-    if (on < 0) { const char *e = getenv("DM_VK_FP16"); on = e ? atoi(e) : (!strcmp(vk_driver_kind(), "mali") ? 0 : 1); if (on < 0) on = 0; }
+    if (on < 0) { const char *e = getenv("DM_VK_FP16"); on = e ? atoi(e) : (!strcmp(vk_driver_kind(), "mali") ? 2 : 1); if (on < 0) on = 0; }
     if (on_cs < 0) { const char *e = getenv("DM_VK_FP16_CS"); on_cs = !(e && !atoi(e)); }
     uint32_t nw = *nw_io;
     if ((is_cs == 2 ? !on : is_cs ? !on_cs : !on) || !w || nw < 20 || w[0] != 0x07230203u) return w;

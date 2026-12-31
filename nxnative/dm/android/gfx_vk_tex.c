@@ -308,6 +308,85 @@ static const fent FT[0x9D] = {
     [0x99] = FX(VK_FORMAT_B8G8R8A8_UNORM), F(VK_FORMAT_B8G8R8A8_UNORM), FX(VK_FORMAT_B8G8R8A8_SRGB), F(VK_FORMAT_B8G8R8A8_SRGB),
 };
 #include "gfx_vk_bc1_astc.h"
+#include "bc7dec_comp.spv.h"
+static struct { VkPipeline p; VkPipelineLayout pl; VkDescriptorSetLayout dl; VkBuffer out_buf; VkDeviceMemory out_mem; VkDeviceSize out_cap; int bad; } g_bc7;
+static int gpu_bc7_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_GPU_BC7"); on = (e && *e) ? (atoi(e) != 0) : !V.has_bc; }
+    return on;
+}
+static int gpu_bc7_init(VkDeviceSize need) {
+    if (g_bc7.bad) return 0;
+    if (!g_bc7.p) {
+        void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *b, uint32_t n);
+        VkDescriptorSetLayoutBinding lb[2] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}
+        };
+        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, lb};
+        VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
+        VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof bc7dec_comp_spv, bc7dec_comp_spv};
+        VkShaderModule sm = VK_NULL_HANDLE;
+        VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_bc7.dl, 1, &pr};
+        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE, "main", NULL}};
+        int ok = !vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_bc7.dl) &&
+                 !vkCreateShaderModule(V.dev, &mi, NULL, &sm) &&
+                 !vkCreatePipelineLayout(V.dev, &pli, NULL, &g_bc7.pl) &&
+                 (ci.stage.module = sm, ci.layout = g_bc7.pl, !vkCreateComputePipelines(V.dev, V.pcache, 1, &ci, NULL, &g_bc7.p));
+        if (sm) vkDestroyShaderModule(V.dev, sm, NULL);
+        if (!ok) { g_bc7.p = VK_NULL_HANDLE; g_bc7.bad = 1; VKLOG("[vk] GPU BC7 compute pipeline init failed: falling back to CPU BC7 decode"); return 0; }
+        vk_dsl_register(g_bc7.dl, lb, 2);
+    }
+    if (need > g_bc7.out_cap) {
+        if (g_bc7.out_buf) vk_defer_free_buffer(g_bc7.out_buf, g_bc7.out_mem);
+        g_bc7.out_buf = VK_NULL_HANDLE; g_bc7.out_mem = VK_NULL_HANDLE; g_bc7.out_cap = 0;
+        VkDeviceSize sz = need < (4ull << 20) ? (4ull << 20) : ((need + 0xfffffull) & ~0xfffffull);
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE};
+        if (vkCreateBuffer(V.dev, &bi, NULL, &g_bc7.out_buf)) return 0;
+        VkMemoryRequirements rq; vkGetBufferMemoryRequirements(V.dev, g_bc7.out_buf, &rq);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size, vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+        if (vkAllocateMemory(V.dev, &ai, NULL, &g_bc7.out_mem)) { vkDestroyBuffer(V.dev, g_bc7.out_buf, NULL); g_bc7.out_buf = VK_NULL_HANDLE; return 0; }
+        vkBindBufferMemory(V.dev, g_bc7.out_buf, g_bc7.out_mem, 0);
+        g_bc7.out_cap = sz;
+    }
+    return 1;
+}
+static int gpu_bc7_upload(VkCommandBuffer cb, vkimg_t *im, uint32_t lv, uint32_t ly,
+                          uint32_t w, uint32_t h, uint32_t z, uint32_t bx, uint32_t by,
+                          const uint8_t *blocks, size_t slab) {
+    if (!gpu_bc7_on()) return 0;
+    uint32_t n = bx * by * z;
+    if (n < 256u) return 0;
+    VkDeviceSize out_bytes = (VkDeviceSize)w * h * z * 4u;
+    if (out_bytes > V.props.limits.maxStorageBufferRange || slab > V.props.limits.maxStorageBufferRange) return 0;
+    VkDeviceSize al = V.props.limits.minStorageBufferOffsetAlignment > 16 ? V.props.limits.minStorageBufferOffsetAlignment : 16;
+    if (!gpu_bc7_init(out_bytes)) return 0;
+    VkBuffer sb; VkDeviceSize so;
+    uint8_t *sp = vk_scratch(slab, al, &sb, &so);
+    if (!sp) return 0;
+    memcpy(sp, blocks, slab);
+    VkDescriptorSet set = vk_alloc_set(g_bc7.dl);
+    VkDescriptorBufferInfo bi[2] = {{sb, so, slab}, {g_bc7.out_buf, 0, out_bytes}};
+    VkWriteDescriptorSet wr[2] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[0], NULL},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[1], NULL}
+    };
+    vkUpdateDescriptorSets(V.dev, 2, wr, 0, NULL);
+    uint32_t pc[5] = {bx, by, w, h, n};
+    uint32_t groups = (n + 63u) / 64u, gx = groups < 65535u ? groups : 65535u, gy = (groups + gx - 1u) / gx;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bc7.p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bc7.pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, g_bc7.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    vkCmdDispatch(cb, gx, gy, 1);
+    VkMemoryBarrier mb0 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb0, 0, NULL, 0, NULL);
+    VkBufferImageCopy r = {0, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
+    vkCmdCopyBufferToImage(cb, g_bc7.out_buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    VkMemoryBarrier mb1 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb1, 0, NULL, 0, NULL);
+    static int logged; if (!logged++) VKLOG("GPU BC7 compute decoder active (first: %ux%ux%u)", w, h, z);
+    return 1;
+}
 static vkfmt_t g_fmt[0x9D]; static uint8_t g_fmt_done[0x9D];
 static int bc1_astc_on(void) {
     static int on = -1;
@@ -431,7 +510,21 @@ void vk_bc_downsample_2x(const vkfmt_t *f, const uint8_t *src, uint32_t sw, uint
         const uint8_t *r0 = src + (size_t)y0 * sw * dbpp;
         const uint8_t *r1 = src + (size_t)y1 * sw * dbpp;
         uint8_t *out = dst + (size_t)y * dw * dbpp;
-        for (uint32_t x = 0; x < dw; x++) {
+        uint32_t x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if (dbpp == 4 && !srgb && sw >= 8) {
+            for (; x + 4 <= dw && (x + 4) * 2u <= sw; x += 4) {
+                uint32x4x2_t a = vld2q_u32((const uint32_t *)(r0 + (size_t)x * 8u));
+                uint32x4x2_t b = vld2q_u32((const uint32_t *)(r1 + (size_t)x * 8u));
+                uint8x16_t a0 = vreinterpretq_u8_u32(a.val[0]), a1 = vreinterpretq_u8_u32(a.val[1]);
+                uint8x16_t b0 = vreinterpretq_u8_u32(b.val[0]), b1 = vreinterpretq_u8_u32(b.val[1]);
+                uint16x8_t lo = vaddq_u16(vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)), vaddl_u8(vget_low_u8(b0), vget_low_u8(b1)));
+                uint16x8_t hi = vaddq_u16(vaddl_u8(vget_high_u8(a0), vget_high_u8(a1)), vaddl_u8(vget_high_u8(b0), vget_high_u8(b1)));
+                vst1q_u8(out + (size_t)x * 4u, vcombine_u8(vrshrn_n_u16(lo, 2), vrshrn_n_u16(hi, 2)));
+            }
+        }
+#endif
+        for (; x < dw; x++) {
             uint32_t x0 = x * 2u < sw ? x * 2u : sw - 1u;
             uint32_t x1 = x0 + 1u < sw ? x0 + 1u : x0;
             const uint8_t *p00 = r0 + (size_t)x0 * dbpp, *p10 = r0 + (size_t)x1 * dbpp;
@@ -879,6 +972,7 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
                 int owned = 0; uint8_t *blocks = pkg_tmp_get(slab, &owned);
                 if (!blocks) { free(copy); return; }
                 if (nvn_deswizzle(&t->d, slv, ly, mem, blocks, pitch)) { if (owned) free(blocks); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+                if (f->dec == 11 && gpu_bc7_upload(cb, im, lv, ly, w, h, z, bx, by, blocks, slab)) { if (owned) free(blocks); continue; }
                 VkBuffer sb; VkDeviceSize so; uint8_t *dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so);
                 bc_decode(f, blocks, pitch, w, h, z, dst); if (owned) free(blocks);
                 VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
@@ -935,6 +1029,7 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
             if (need_btnimg) maybe_swap_shadow_btnimg(im, t, lv, ly, slab, blocks);
             if (blocks) {
                 if (f->hw_bc) { dst = vk_scratch((size_t)bx * by * z * vk_hw_bc_dst_bpb(f->hw_bc), 16, &sb, &so); vk_hw_bc_transcode(f->hw_bc, blocks, pitch, pitch * by, w, h, z, dst); }
+                else if (f->dec == 11 && gpu_bc7_upload(cb, im, lv, ly, w, h, z, bx, by, blocks, slab)) { if (owned) free(blocks); continue; }
                 else if (f->dec) { dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so); bc_decode(f, blocks, pitch, w, h, z, dst); }
                 else { dst = vk_scratch(slab, 16, &sb, &so); memcpy(dst, blocks, slab); }
                 if (owned) free(blocks);
@@ -1056,7 +1151,10 @@ extern uint64_t g_tex_frame;   // presents so far, for the packaged textures' la
 // last EVICT_KEEP presents go (their memory now holds another texture; one drawn again is made and filled again). Called with g_img_mu held
 enum { EVICT_KEEP = 60 };
 static uint64_t g_img_n, g_img_bytes, g_img_evicted;   // live images and their bytes, images evicted so far (vk_tex_sweep's line)
-static void img_drop(vkimg_t *im) { if (im->bc_draw) { vkimg_t *d = im->bc_draw; vk_lrz_forget(d); vk_tex_view_drop_all(d); if (d->sub) vk_defer_free_image_sub(d->img, d->sub); else vk_defer_free_image(d->img, d->mem); free(d->bc_tex); free(d); }
+static uint64_t g_img_drop_gen;
+typedef struct { uint64_t dgen, serial; const void *pool; int64_t off; uint32_t fmt, flags; vkimg_t *im; } tex_l1_ent;
+static __thread tex_l1_ent g_tex_l1[128];
+static void img_drop(vkimg_t *im) { __atomic_fetch_add(&g_img_drop_gen, 1, __ATOMIC_RELEASE); if (im->bc_draw) { vkimg_t *d = im->bc_draw; vk_lrz_forget(d); vk_tex_view_drop_all(d); if (d->sub) vk_defer_free_image_sub(d->img, d->sub); else vk_defer_free_image(d->img, d->mem); free(d->bc_tex); free(d); }
     vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->gpu_bytes ? im->gpu_bytes : (im->size > 0 ? (uint64_t)im->size : 0); imgpool_del(im); alias_unlink(im); vk_tex_view_drop_all(im); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
 static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
     akey ks[64]; int n = 0;
@@ -1075,25 +1173,36 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     const vkfmt_t *f = vk_fmt(t->d.format);
     if (!f) { VKRED_ONCE(14, "texture format %#x has no Vulkan counterpart here (first case %ux%u target %d)", t->d.format, t->d.width, t->d.height, t->d.target); return NULL; }
     if (t->d.target == NVN_TEXTURE_TARGET_BUFFER) return NULL;   // buffer textures: texel buffer views of the pool (vk_tex_view)
-    // flags that do not change the storage's layout are not part of the key: on the Switch two textures over the same memory that differ only in them see the
-    // same texels. Xenoblade Chronicles 3 renders its shadow maps and depth-stencil buffer through textures with COMPRESSIBLE and samples them through others with
-    // IMAGE added; as separate images those were never written, the shadows were total and the stencil's material tags 0, and its lit scene black. IMAGE stays
-    // in the key for colour formats (it gives the image storage usage), not for depth and stencil, which cannot be storage images
-    akey k; tex_akey(t, f, &k);
-    int keyed = t->pool != NULL;
-    // CPU-write marks affect uploads below, never storage identity. Packaged
-    // initialization metadata may close a family but cannot split existing peers.
-    pthread_mutex_lock(&g_img_mu);
-    vkimg_t *im = keyed ? texture_storage_lookup(&k, t) : nvn_hm_get(&g_by_serial, &t->serial);
-    if (!im) {
-        if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
-        im = img_new(t, vk_fmt(k.d.format)); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
-        if (k.family) im->family_formats = texture_family_bit(t->d.format);
-        im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += im->gpu_bytes ? im->gpu_bytes : t->L.size;
-        if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); imgpool_add(im, &k); } else nvn_hm_put(&g_by_serial, &t->serial, im);
+    vkimg_t *im = NULL;
+    uint64_t dgen = __atomic_load_n(&g_img_drop_gen, __ATOMIC_ACQUIRE);
+    tex_l1_ent *l1 = &g_tex_l1[(t->serial ^ (t->serial >> 7)) & 127u];
+    if (vk_sub_open() && l1->im && l1->dgen == dgen && l1->serial == t->serial &&
+        l1->pool == t->pool && l1->off == t->off && l1->fmt == t->d.format && l1->flags == t->d.flags) {
+        im = l1->im;
+        im->used = g_tex_frame; im->released = 0;
+    } else {
+        // flags that do not change the storage's layout are not part of the key: on the Switch two textures over the same memory that differ only in them see the
+        // same texels. Xenoblade Chronicles 3 renders its shadow maps and depth-stencil buffer through textures with COMPRESSIBLE and samples them through others with
+        // IMAGE added; as separate images those were never written, the shadows were total and the stencil's material tags 0, and its lit scene black. IMAGE stays
+        // in the key for colour formats (it gives the image storage usage), not for depth and stencil, which cannot be storage images
+        akey k; tex_akey(t, f, &k);
+        int keyed = t->pool != NULL;
+        // CPU-write marks affect uploads below, never storage identity. Packaged
+        // initialization metadata may close a family but cannot split existing peers.
+        pthread_mutex_lock(&g_img_mu);
+        im = keyed ? texture_storage_lookup(&k, t) : nvn_hm_get(&g_by_serial, &t->serial);
+        if (!im) {
+            if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
+            im = img_new(t, vk_fmt(k.d.format)); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
+            if (k.family) im->family_formats = texture_family_bit(t->d.format);
+            im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += im->gpu_bytes ? im->gpu_bytes : t->L.size;
+            if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); imgpool_add(im, &k); } else nvn_hm_put(&g_by_serial, &t->serial, im);
+        }
+        im->used = g_tex_frame; im->released = 0;
+        dgen = __atomic_load_n(&g_img_drop_gen, __ATOMIC_ACQUIRE);
+        pthread_mutex_unlock(&g_img_mu);
+        *l1 = (tex_l1_ent){dgen, t->serial, t->pool, t->off, t->d.format, t->d.flags, im};
     }
-    im->used = g_tex_frame; im->released = 0;
-    pthread_mutex_unlock(&g_img_mu);
     if (!vk_sub_open()) return __atomic_load_n(&im->looked, __ATOMIC_ACQUIRE) ? im : NULL;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
     int first = !__atomic_exchange_n(&im->looked, 1, __ATOMIC_ACQ_REL);   // its first use is the first lookup inside a submission, not its creation (which may have been outside one)
     const uint8_t *tmem = tex_mem(t);

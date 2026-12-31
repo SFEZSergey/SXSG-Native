@@ -274,6 +274,9 @@ DM_TOUCH_HAPTICS	int		debug,ios	?	DmGamepad.m
 DM_TOUCH_LOG	str		debug	?	hle_touch.c	DM_TOUCH_LOG=1 also logs each gesture entry (up to 500 lines)
 DM_UDC_SELFTEST	str		debug,ios	?	nvn_mtl.m	
 DM_VK_ASYNC_PIPE	bool	1	profile	live	gfx_vk_exec.c	0 = new pipelines are built on the replay thread, not in the background
+DM_VK_BC1_ASTC	bool	1	profile	start	gfx_vk_tex.c	transcode BC1 textures to ASTC 4x4 on devices without native BC support
+DM_VK_BC3_ASTC	bool	1	profile	start	gfx_vk_tex.c	transcode BC3 textures to ASTC 4x4 on devices without native BC support
+DM_VK_BC45_EAC	bool	1	profile	start	gfx_vk_tex.c	transcode BC4/BC5 textures to ETC2 EAC on devices without native BC support
 DM_VK_BC_CPU_HALF	bool	0	profile	start	gfx_vk_tex.c	downsample >=512 CPU-decoded BC textures 2x2 on GPUs without hardware BC (auto-enabled on <=4.5 GiB RAM)
 DM_VK_BC_DRAW	int	0	profile	start	gfx_vk_tex.c	a BC texture the game draws blocks into through an uncompressed view (one texel a block, as a GPU encoder writes) gets a stand-in image in that view's format, sized in blocks, that its passes draw into: 0 = off (draws go into the image itself), 1 = 3D textures only, 2 = every BC texture. Blocks go back into the image after each pass; on a device without BC textures (PowerVR) BC1-BC5 are decoded into its CPU-decoded image on the GPU (shaders/bcdec.comp), with the stand-in seeded once from guest memory, so a GPU copy into the image (at any time) or a CPU upload after its first pass is undone where a pass leaves blocks uncovered. BC6H and BC7 there keep the direct path. Breath of the Wild's teleport noise needs it
 DM_VK_BIND_DUMP	str		debug	start	gfx_vk_exec.c	writes the storage of the texture that binding of that pixel shader really resolved to (at most 8 files) to `$DM_ROOT/bind_<fs>_b<binding>_<w>x<h>_f<format>_s<serial>.bin` (the current folder when `DM_ROOT` is unset); slots alone are polluted by stale entries of earlier draws
@@ -301,6 +304,7 @@ DM_VK_FP16	int	1	profile	start	gfx_vk_shader.c	decorate safe fragment ALU instru
 DM_VK_FP16_CS	bool	1	profile	start	gfx_vk_shader.c	decorate safe ALU instructions in image-writing compute shaders with RelaxedPrecision (FP16) (0 = full FP32)
 DM_VK_FRONT	int		debug	start	gfx_vk_exec.c	2`
 DM_VK_FSR_EASU	str	auto	profile	start	gfx_vk_present.c	"auto" (default), 1 (always 12-tap EASU+RCAS), or 0 (fast 5-tap bilinear+RCAS on present)
+DM_VK_GPU_BC7	bool	1	profile	start	gfx_vk_tex.c	decode BC7 textures on the GPU via compute shader on devices without native BC support
 DM_VK_GS_SPLIT	bool	0	profile	live	gfx_vk_exec.c	1 = split geometry-shader draws (gfx_vk_gs_split.c)
 DM_VK_LIN_BACK	bool		debug	live	gfx_vk_exec.c	what the GPU draws into a linear render target (NVN `LINEAR_RENDER_TARGET`) stays in the Vulkan image, as before (default: copied back to the texture's pool memory after the pass, so the CPU can read it; Super Mario Odyssey's ground fog reads its wave surface this way)
 DM_VK_LIST_AT	str		debug	?	gfx_vk_exec.c	DM_VK_LIST_AT=<present>: the pass list of every submission over two presents from there

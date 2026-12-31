@@ -87,13 +87,94 @@ static void decode_rows(const bc_job_t *j) {
     }
 }
 
-static void *decode_worker(void *arg) {
+// Persistent 3-worker pool shared by CPU BC decode and BC->ASTC/EAC transcode.
+enum { BC_POOL_WORKERS = 3 };
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv_work, cv_done;
+    pthread_t th[BC_POOL_WORKERS];
+    int inited, nworkers;
+    uint64_t gen;
+    int pending;
+    void (*fn)(uint32_t y0, uint32_t y1, void *ctx);
+    void *ctx;
+    uint32_t y0[BC_POOL_WORKERS], y1[BC_POOL_WORKERS];
+} bc_pool_t;
+static bc_pool_t g_bc_pool = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv_work = PTHREAD_COND_INITIALIZER, .cv_done = PTHREAD_COND_INITIALIZER };
+
+static void *bc_pool_worker(void *arg) {
+    int id = (int)(intptr_t)arg;
 #ifdef __ANDROID__
     extern __attribute__((weak)) void dm_perf_guest_thread(void);
     if (dm_perf_guest_thread) dm_perf_guest_thread();
 #endif
-    decode_rows((const bc_job_t *)arg);
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_bc_pool.mu);
+        while (g_bc_pool.gen == seen) pthread_cond_wait(&g_bc_pool.cv_work, &g_bc_pool.mu);
+        seen = g_bc_pool.gen;
+        void (*fn)(uint32_t, uint32_t, void *) = g_bc_pool.fn;
+        void *ctx = g_bc_pool.ctx;
+        uint32_t a = g_bc_pool.y0[id], b = g_bc_pool.y1[id];
+        pthread_mutex_unlock(&g_bc_pool.mu);
+        if (fn && b > a) fn(a, b, ctx);
+        pthread_mutex_lock(&g_bc_pool.mu);
+        if (--g_bc_pool.pending == 0) pthread_cond_signal(&g_bc_pool.cv_done);
+        pthread_mutex_unlock(&g_bc_pool.mu);
+    }
     return NULL;
+}
+
+static void bc_pool_init_locked(void) {
+    if (g_bc_pool.inited) return;
+    g_bc_pool.inited = 1;
+    for (int i = 0; i < BC_POOL_WORKERS; i++) {
+        if (!pthread_create(&g_bc_pool.th[i], NULL, bc_pool_worker, (void *)(intptr_t)i)) {
+            pthread_detach(g_bc_pool.th[i]);
+            g_bc_pool.nworkers++;
+        }
+    }
+}
+
+void nvn_bc_parallel_for(uint32_t ny, void (*fn)(uint32_t y0, uint32_t y1, void *ctx), void *ctx) {
+    if (!fn || ny == 0) return;
+    if (ny < 8) { fn(0, ny, ctx); return; }
+    static pthread_mutex_t call_mu = PTHREAD_MUTEX_INITIALIZER;
+    if (pthread_mutex_trylock(&call_mu) != 0) { fn(0, ny, ctx); return; }
+    pthread_mutex_lock(&g_bc_pool.mu);
+    bc_pool_init_locked();
+    int nw = g_bc_pool.nworkers;
+    if (nw <= 0) {
+        pthread_mutex_unlock(&g_bc_pool.mu);
+        pthread_mutex_unlock(&call_mu);
+        fn(0, ny, ctx);
+        return;
+    }
+    int ntot = nw + 1;
+    g_bc_pool.fn = fn;
+    g_bc_pool.ctx = ctx;
+    for (int i = 0; i < nw; i++) {
+        g_bc_pool.y0[i] = (ny * (uint32_t)i) / (uint32_t)ntot;
+        g_bc_pool.y1[i] = (ny * (uint32_t)(i + 1)) / (uint32_t)ntot;
+    }
+    uint32_t my0 = (ny * (uint32_t)nw) / (uint32_t)ntot;
+    g_bc_pool.pending = nw;
+    g_bc_pool.gen++;
+    pthread_cond_broadcast(&g_bc_pool.cv_work);
+    pthread_mutex_unlock(&g_bc_pool.mu);
+
+    if (ny > my0) fn(my0, ny, ctx);
+
+    pthread_mutex_lock(&g_bc_pool.mu);
+    while (g_bc_pool.pending > 0) pthread_cond_wait(&g_bc_pool.cv_done, &g_bc_pool.mu);
+    pthread_mutex_unlock(&g_bc_pool.mu);
+    pthread_mutex_unlock(&call_mu);
+}
+
+static void decode_rows_range(uint32_t y0, uint32_t y1, void *ctx) {
+    bc_job_t j = *(const bc_job_t *)ctx;
+    j.y0 = y0; j.y1 = y1;
+    decode_rows(&j);
 }
 
 int nvn_bc_decode(int f, unsigned w, unsigned h, unsigned d,
@@ -107,20 +188,9 @@ int nvn_bc_decode(int f, unsigned w, unsigned h, unsigned d,
         !fits(dst_size, dst_row, dst_slice, (size_t)w * pixel, h, d)) return -1;
     int mt = (size_t)d * nx * ny >= 2048 && ny >= 8;
     for (unsigned z = 0; z < d; z++) {
-        if (!mt) {
-            bc_job_t job = {f, w, h, z, nx, ny, 0, ny, pixel, block, src, src_row, src_slice, dst, dst_row, dst_slice};
-            decode_rows(&job);
-            continue;
-        }
-        pthread_t th[3]; int spawned[3] = {0}; bc_job_t jobs[4];
-        for (int t = 0; t < 4; t++) {
-            unsigned y0 = (ny * (unsigned)t) / 4, y1 = (ny * (unsigned)(t + 1)) / 4;
-            jobs[t] = (bc_job_t){f, w, h, z, nx, ny, y0, y1, pixel, block, src, src_row, src_slice, dst, dst_row, dst_slice};
-            if (t < 3 && y1 > y0) spawned[t] = !pthread_create(&th[t], NULL, decode_worker, &jobs[t]);
-        }
-        for (int t = 0; t < 3; t++) if (!spawned[t] && jobs[t].y1 > jobs[t].y0) decode_rows(&jobs[t]);
-        if (jobs[3].y1 > jobs[3].y0) decode_rows(&jobs[3]);
-        for (int t = 0; t < 3; t++) if (spawned[t]) pthread_join(th[t], NULL);
+        bc_job_t job = {f, w, h, z, nx, ny, 0, ny, pixel, block, src, src_row, src_slice, dst, dst_row, dst_slice};
+        if (!mt) decode_rows(&job);
+        else nvn_bc_parallel_for(ny, decode_rows_range, &job);
     }
     return 0;
 }

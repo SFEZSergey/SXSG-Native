@@ -1,0 +1,187 @@
+#version 450
+// Ported from bcdec_bc7 (https://github.com/iOrange/bcdec, MIT / Unlicense).
+// Decodes BC7 blocks from Src (4 uints/block) into tightly packed RGBA8 uints in Dst
+// (rows of p.w texels, p.h rows per slice, p.z slices). One invocation decodes one 4x4 block.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Src { uint s[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { uint d[]; };
+layout(push_constant) uniform P { uint bx, by, w, h, n; } p;
+
+const uint P2[64] = uint[](
+    0x50505050u, 0x40404040u, 0x54545454u, 0x54505040u, 0x50404000u, 0x55545450u, 0x55545040u, 0x54504000u,
+    0x50400000u, 0x55555450u, 0x55544000u, 0x54400000u, 0x55555440u, 0x55550000u, 0x55555500u, 0x55000000u,
+    0x55150100u, 0x00004054u, 0x15010000u, 0x00405054u, 0x00004050u, 0x15050100u, 0x05010000u, 0x40505054u,
+    0x00404050u, 0x05010100u, 0x14141414u, 0x05141450u, 0x01155440u, 0x00555500u, 0x15014054u, 0x05414150u,
+    0x44444444u, 0x55005500u, 0x11441144u, 0x05055050u, 0x05500550u, 0x11114444u, 0x41144114u, 0x44111144u,
+    0x15055054u, 0x01055040u, 0x05041050u, 0x05455150u, 0x14414114u, 0x50050550u, 0x41411414u, 0x00141400u,
+    0x00041504u, 0x00105410u, 0x10541000u, 0x04150400u, 0x50410514u, 0x41051450u, 0x05415014u, 0x14054150u,
+    0x41050514u, 0x41505014u, 0x40011554u, 0x54150140u, 0x50505500u, 0x00555050u, 0x15151010u, 0x54540404u
+);
+const uint A2_1[64] = uint[](
+    15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u,
+    15u,  2u,  8u,  2u,  2u,  8u,  8u, 15u,  2u,  8u,  2u,  2u,  8u,  8u,  2u,  2u,
+    15u, 15u,  6u,  8u,  2u,  8u, 15u, 15u,  2u,  8u,  2u,  2u,  2u, 15u, 15u,  6u,
+     6u,  2u,  6u,  8u, 15u, 15u,  2u,  2u, 15u, 15u, 15u, 15u, 15u,  2u,  2u, 15u
+);
+const uint P3[64] = uint[](
+    0xaa685050u, 0x6a5a5040u, 0x5a5a4200u, 0x5450a0a8u, 0xa5a50000u, 0xa0a05050u, 0x5555a0a0u, 0x5a5a5050u,
+    0xaa550000u, 0xaa555500u, 0xaaaa5500u, 0x90909090u, 0x94949494u, 0xa4a4a4a4u, 0xa9a59450u, 0x2a0a4250u,
+    0xa5945040u, 0x0a425054u, 0xa5a5a500u, 0x55a0a0a0u, 0xa8a85454u, 0x6a6a4040u, 0xa4a45000u, 0x1a1a0500u,
+    0x0050a4a4u, 0xaaa59090u, 0x14696914u, 0x69691400u, 0xa08585a0u, 0xaa821414u, 0x50a4a450u, 0x6a5a0200u,
+    0xa9a58000u, 0x5090a0a8u, 0xa8a09050u, 0x24242424u, 0x00aa5500u, 0x24924924u, 0x24499224u, 0x50a50a50u,
+    0x500aa550u, 0xaaaa4444u, 0x66660000u, 0xa5a0a5a0u, 0x50a050a0u, 0x69286928u, 0x44aaaa44u, 0x66666600u,
+    0xaa444444u, 0x54a854a8u, 0x95809580u, 0x96969600u, 0xa85454a8u, 0x80959580u, 0xaa141414u, 0x96960000u,
+    0xaaaa1414u, 0xa05050a0u, 0xa0a5a5a0u, 0x96000000u, 0x40804080u, 0xa9a8a9a8u, 0xaaaaaa44u, 0x2a4a5254u
+);
+const uint A3_1[64] = uint[](
+     3u,  3u, 15u, 15u,  8u,  3u, 15u, 15u,  8u,  8u,  6u,  6u,  6u,  5u,  3u,  3u,
+     3u,  3u,  8u, 15u,  3u,  3u,  6u, 10u,  5u,  8u,  8u,  6u,  8u,  5u, 15u, 15u,
+     8u, 15u,  3u,  5u,  6u, 10u,  8u, 15u, 15u,  3u, 15u,  5u, 15u, 15u, 15u, 15u,
+     3u, 15u,  5u,  5u,  5u,  8u,  5u, 10u,  5u, 10u,  8u, 13u, 15u, 12u,  3u,  3u
+);
+const uint A3_2[64] = uint[](
+    15u,  8u,  8u,  3u, 15u, 15u,  3u,  8u, 15u, 15u, 15u, 15u, 15u, 15u, 15u,  8u,
+    15u,  8u, 15u,  3u, 15u,  8u, 15u,  8u,  3u, 15u,  6u, 10u, 15u, 15u, 10u,  8u,
+    15u,  3u, 15u, 10u, 10u,  8u,  9u, 10u,  6u, 15u,  8u, 15u,  3u,  6u,  6u,  8u,
+    15u,  3u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u,  3u, 15u, 15u,  8u
+);
+
+const uint W2[4]  = uint[](0u, 21u, 43u, 64u);
+const uint W3[8]  = uint[](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
+const uint W4[16] = uint[](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
+const uint CBITS[8] = uint[](4u, 6u, 5u, 7u, 5u, 7u, 7u, 5u);
+const uint ABITS[8] = uint[](0u, 0u, 0u, 0u, 6u, 8u, 7u, 5u);
+
+uint bw[4];
+uint bpos;
+
+uint read_bits(uint n) {
+    uint w = bpos >> 5;
+    uint o = bpos & 31u;
+    bpos += n;
+    uint v = bw[w] >> o;
+    if (o + n > 32u && w < 3u) v |= bw[w + 1u] << (32u - o);
+    return v & ((1u << n) - 1u);
+}
+
+uint interp(uint a, uint b, uint w) {
+    return ((64u - w) * a + w * b + 32u) >> 6;
+}
+
+uint get_weight(uint bits, uint idx) {
+    if (bits == 2u) return W2[idx];
+    if (bits == 3u) return W3[idx];
+    return W4[idx];
+}
+
+void main() {
+    uint bi = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
+    if (bi >= p.n) return;
+
+    uint bo = bi * 4u;
+    bw[0] = s[bo]; bw[1] = s[bo + 1u]; bw[2] = s[bo + 2u]; bw[3] = s[bo + 3u];
+    bpos = 0u;
+
+    uint slice_blocks = p.bx * p.by;
+    uint sl = bi / slice_blocks;
+    uint rem = bi - sl * slice_blocks;
+    uint by_i = rem / p.bx;
+    uint bx_i = rem - by_i * p.bx;
+    uint x0 = bx_i * 4u;
+    uint y0 = by_i * 4u;
+    uint slice_off = sl * p.w * p.h;
+
+    uint mode = 0u;
+    while (mode < 8u && read_bits(1u) == 0u) mode++;
+    if (mode >= 8u) {
+        for (uint ry = 0u; ry < 4u; ry++) {
+            if (y0 + ry >= p.h) break;
+            uint row_off = slice_off + (y0 + ry) * p.w + x0;
+            for (uint rx = 0u; rx < 4u; rx++) {
+                if (x0 + rx >= p.w) break;
+                d[row_off + rx] = 0u;
+            }
+        }
+        return;
+    }
+
+    uint num_part = (mode == 0u || mode == 2u) ? 3u : ((mode == 1u || mode == 3u || mode == 7u) ? 2u : 1u);
+    uint part = 0u;
+    if (num_part > 1u) part = read_bits(mode == 0u ? 4u : 6u);
+    uint num_ep = num_part * 2u;
+
+    uint rot = 0u, idx_sel = 0u;
+    if (mode == 4u || mode == 5u) {
+        rot = read_bits(2u);
+        if (mode == 4u) idx_sel = read_bits(1u);
+    }
+
+    uvec4 ep[6];
+    for (uint j = 0u; j < 6u; j++) ep[j] = uvec4(0u, 0u, 0u, 255u);
+    uint cb = CBITS[mode], ab = ABITS[mode];
+    for (uint c = 0u; c < 3u; c++) {
+        for (uint j = 0u; j < num_ep; j++) ep[j][c] = read_bits(cb);
+    }
+    if (ab > 0u) {
+        for (uint j = 0u; j < num_ep; j++) ep[j].a = read_bits(ab);
+    }
+
+    uint has_p = (0xCBu >> mode) & 1u;
+    if (has_p != 0u) {
+        for (uint j = 0u; j < num_ep; j++) ep[j] <<= 1u;
+        if (mode == 1u) {
+            uint p0 = read_bits(1u), p1 = read_bits(1u);
+            ep[0].rgb |= p0; ep[1].rgb |= p0;
+            ep[2].rgb |= p1; ep[3].rgb |= p1;
+        } else {
+            for (uint j = 0u; j < num_ep; j++) ep[j] |= read_bits(1u);
+        }
+    }
+
+    uint cprec = cb + has_p;
+    uint aprec = ab + has_p;
+    for (uint j = 0u; j < num_ep; j++) {
+        ep[j].rgb = (ep[j].rgb << (8u - cprec)) | (ep[j].rgb >> (2u * cprec - 8u));
+        if (ab > 0u) ep[j].a = (ep[j].a << (8u - aprec)) | (ep[j].a >> (2u * aprec - 8u));
+        else ep[j].a = 255u;
+    }
+
+    uint ib1 = (mode == 0u || mode == 1u) ? 3u : ((mode == 6u) ? 4u : 2u);
+    uint ib2 = (mode == 4u) ? 3u : ((mode == 5u) ? 2u : 0u);
+    uint pmask = (num_part == 2u) ? P2[part] : ((num_part == 3u) ? P3[part] : 0u);
+    uint anc1 = (num_part == 2u) ? A2_1[part] : ((num_part == 3u) ? A3_1[part] : 99u);
+    uint anc2 = (num_part == 3u) ? A3_2[part] : 99u;
+
+    uint idx1[16];
+    for (uint t = 0u; t < 16u; t++) {
+        uint bits = ib1 - ((t == 0u || t == anc1 || t == anc2) ? 1u : 0u);
+        idx1[t] = read_bits(bits);
+    }
+
+    for (uint t = 0u; t < 16u; t++) {
+        uint sub = (pmask >> (2u * t)) & 3u;
+        uint i1 = idx1[t];
+        uvec4 e0 = ep[sub * 2u], e1 = ep[sub * 2u + 1u];
+        uint wc, wa;
+        if (ib2 == 0u) {
+            wc = get_weight(ib1, i1);
+            wa = wc;
+        } else {
+            uint i2 = read_bits(t == 0u ? (ib2 - 1u) : ib2);
+            if (idx_sel == 0u) { wc = get_weight(ib1, i1); wa = get_weight(ib2, i2); }
+            else               { wc = get_weight(ib2, i2); wa = get_weight(ib1, i1); }
+        }
+        uint r = interp(e0.r, e1.r, wc);
+        uint g = interp(e0.g, e1.g, wc);
+        uint b = interp(e0.b, e1.b, wc);
+        uint a = interp(e0.a, e1.a, wa);
+        if (rot == 1u)      { uint tmp = a; a = r; r = tmp; }
+        else if (rot == 2u) { uint tmp = a; a = g; g = tmp; }
+        else if (rot == 3u) { uint tmp = a; a = b; b = tmp; }
+
+        uint ry = t >> 2, rx = t & 3u;
+        if (y0 + ry < p.h && x0 + rx < p.w) {
+            d[slice_off + (y0 + ry) * p.w + (x0 + rx)] = r | (g << 8) | (b << 16) | (a << 24);
+        }
+    }
+}

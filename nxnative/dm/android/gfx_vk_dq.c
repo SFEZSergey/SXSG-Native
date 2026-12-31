@@ -43,13 +43,13 @@ void vk_dq_drain(void) {
     g_dq_drains++; wake();
     for (int i = 0; i < 2000 && atomic_load_explicit(&g_rd, memory_order_acquire) < w; i++) sched_yield();   // the recorder is usually a few calls behind
     if (atomic_load_explicit(&g_rd, memory_order_acquire) >= w) return;
-    pthread_mutex_lock(&g_mu); atomic_store(&g_draining, 1);
+    pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_draining, 1);
     while (atomic_load_explicit(&g_rd, memory_order_acquire) < w) { pthread_cond_signal(&g_cv);
         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 1;
         if (pthread_cond_timedwait(&g_dcv, &g_mu, &dl)) { uint64_t rd = atomic_load(&g_rd); const rec_hdr *h = (const rec_hdr *)(g_ring + rd % RING); static int n;
             if (n++ < 20) VKLOG("[RED] two-stage replay: a drain waits over 1 s: written %llu, published %llu, read %llu; the record there: op %u size %u",
                 (unsigned long long)w, (unsigned long long)atomic_load(&g_pub), (unsigned long long)rd, h->op, h->size); } }
-    atomic_store(&g_draining, 0); pthread_mutex_unlock(&g_mu);
+    atomic_fetch_sub(&g_draining, 1); pthread_mutex_unlock(&g_mu);
 }
 static void *rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
     size_t need = (sizeof(rec_hdr) + n + 15) & ~(size_t)15;   // 16-byte records: the ring's end always has room for a whole header
@@ -164,16 +164,23 @@ static void run(const rec_hdr *h) {
     }
 }
 static void *recorder_main(void *arg) {
-    (void)arg; pthread_setname_np(pthread_self(), "vk record"); uint64_t r = 0;
+    (void)arg; pthread_setname_np(pthread_self(), "vk record");
+#ifdef __ANDROID__
+    extern __attribute__((weak)) void dm_perf_guest_thread(void);
+    if (dm_perf_guest_thread) dm_perf_guest_thread();
+#endif
+    uint64_t r = 0;
     for (;;) {
         uint64_t pub = atomic_load(&g_pub);
         if (r == pub) {
             for (int i = 0; i < 200 && (pub = atomic_load(&g_pub)) == r; i++) sched_yield();   // the producer usually queues the next call within microseconds
             if (pub == r) {
                 pthread_mutex_lock(&g_mu);
-                if (atomic_load(&g_draining)) pthread_cond_broadcast(&g_dcv);
                 atomic_store(&g_sleeping, 1);
-                while ((pub = atomic_load(&g_pub)) == r) pthread_cond_wait(&g_cv, &g_mu);
+                while ((pub = atomic_load(&g_pub)) == r) {
+                    if (atomic_load(&g_draining) > 0) pthread_cond_broadcast(&g_dcv);
+                    pthread_cond_wait(&g_cv, &g_mu);
+                }
                 atomic_store(&g_sleeping, 0); pthread_mutex_unlock(&g_mu);
             }
         }

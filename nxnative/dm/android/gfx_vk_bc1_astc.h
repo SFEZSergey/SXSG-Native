@@ -17,6 +17,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static inline uint32_t vk_bitrev32(uint32_t x) {
 #if defined(__clang__)
@@ -400,26 +403,39 @@ static inline void vk_bc4_block_to_eac_r11(int is_signed, const uint8_t src[8], 
                 if (base_i < bmin) base_i = bmin;
                 if (base_i > bmax) base_i = bmax;
 
-                int32_t cand[8];
+                int16_t cand[8];
                 for (int j = 0; j < 8; j++) {
                     int32_t c = base_i + (int32_t)tab[j] * mult;
                     if (c < bmin) c = bmin;
                     if (c > bmax) c = bmax;
-                    cand[j] = c;
+                    cand[j] = (int16_t)c;
                 }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                int16x8_t vcand = vld1q_s16(cand);
+                static const uint16_t idx_lanes[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+                uint16x8_t vidx = vld1q_u16(idx_lanes);
+#endif
                 int32_t err = 0;
                 uint8_t lut[8];
                 for (int k = 0; k < 8; k++) {
                     if (!cnt[k]) { lut[k] = 0; continue; }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    uint16x8_t vd = vreinterpretq_u16_s16(vabdq_s16(vdupq_n_s16((int16_t)pal[k]), vcand));
+                    // Pack (distance << 3) | lane_idx so vminvq_u16 finds min distance AND lowest tie-breaking index in 1 op!
+                    uint16_t best_packed = vminvq_u16(vorrq_u16(vshlq_n_u16(vd, 3), vidx));
+                    lut[k] = (uint8_t)(best_packed & 7u);
+                    err += (int32_t)(best_packed >> 3) * (int32_t)cnt[k];
+#else
                     int32_t target = pal[k], bd = 10000;
                     uint8_t bj = 0;
                     for (int j = 0; j < 8; j++) {
-                        int32_t d = target - cand[j];
+                        int32_t d = target - (int32_t)cand[j];
                         if (d < 0) d = -d;
                         if (d < bd) { bd = d; bj = (uint8_t)j; }
                     }
                     lut[k] = bj;
                     err += bd * (int32_t)cnt[k];
+#endif
                 }
                 if (err < best_err) {
                     best_err = err; best_base = base_i; best_mult = mult; best_tid = tab_ids[ti];
@@ -511,15 +527,39 @@ static inline void vk_bc5_to_eac_slices(int is_signed, const uint8_t *src, size_
 static inline size_t vk_hw_bc_dst_bpb(uint8_t hw_bc) {
     return (hw_bc == 4u || hw_bc == 5u) ? 8u : 16u;
 }
+typedef struct {
+    uint8_t hw_bc;
+    uint32_t bx, by, s;
+    const uint8_t *sp;
+    uint8_t *dp;
+    size_t pitch, dst_row;
+} vk_hw_bc_job_t;
+static inline void vk_hw_bc_run_rows(uint32_t y0, uint32_t y1, void *ctx) {
+    const vk_hw_bc_job_t *j = (const vk_hw_bc_job_t *)ctx;
+    uint32_t bx = j->bx;
+    for (uint32_t y = y0; y < y1; y++) {
+        const uint8_t *sr = j->sp + (size_t)y * j->pitch;
+        uint8_t *dr = j->dp + (size_t)y * j->dst_row;
+        switch (j->hw_bc) {
+        case 1: for (uint32_t x = 0; x < bx; x++) vk_bc1_block_to_astc4x4(0, sr + (size_t)x * 8u, dr + (size_t)x * 16u); break;
+        case 2: for (uint32_t x = 0; x < bx; x++) vk_bc1_block_to_astc4x4(1, sr + (size_t)x * 8u, dr + (size_t)x * 16u); break;
+        case 3: for (uint32_t x = 0; x < bx; x++) vk_bc3_block_to_astc4x4(sr + (size_t)x * 16u, dr + (size_t)x * 16u); break;
+        case 4: for (uint32_t x = 0; x < bx; x++) vk_bc4_block_to_eac_r11(0, sr + (size_t)x * 8u, dr + (size_t)x * 8u); break;
+        case 5: for (uint32_t x = 0; x < bx; x++) vk_bc4_block_to_eac_r11(1, sr + (size_t)x * 8u, dr + (size_t)x * 8u); break;
+        case 6: for (uint32_t x = 0; x < bx; x++) { const uint8_t *sb = sr + (size_t)x * 16u; uint8_t *db = dr + (size_t)x * 16u; vk_bc4_block_to_eac_r11(0, sb, db); vk_bc4_block_to_eac_r11(0, sb + 8, db + 8); } break;
+        case 7: for (uint32_t x = 0; x < bx; x++) { const uint8_t *sb = sr + (size_t)x * 16u; uint8_t *db = dr + (size_t)x * 16u; vk_bc4_block_to_eac_r11(1, sb, db); vk_bc4_block_to_eac_r11(1, sb + 8, db + 8); } break;
+        }
+    }
+}
 static inline void vk_hw_bc_transcode(uint8_t hw_bc, const uint8_t *src, size_t pitch, size_t slice,
                                       uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) {
-    switch (hw_bc) {
-    case 1: vk_bc1_to_astc4x4_slices(0, src, pitch, slice, w, h, z, dst); break;
-    case 2: vk_bc1_to_astc4x4_slices(1, src, pitch, slice, w, h, z, dst); break;
-    case 3: vk_bc3_to_astc4x4_slices(src, pitch, slice, w, h, z, dst); break;
-    case 4: vk_bc4_to_eac_slices(0, src, pitch, slice, w, h, z, dst); break;
-    case 5: vk_bc4_to_eac_slices(1, src, pitch, slice, w, h, z, dst); break;
-    case 6: vk_bc5_to_eac_slices(0, src, pitch, slice, w, h, z, dst); break;
-    case 7: vk_bc5_to_eac_slices(1, src, pitch, slice, w, h, z, dst); break;
+    extern __attribute__((weak)) void nvn_bc_parallel_for(uint32_t ny, void (*fn)(uint32_t, uint32_t, void *), void *ctx);
+    uint32_t bx = (w + 3u) / 4u, by = (h + 3u) / 4u;
+    size_t dst_row = (size_t)bx * vk_hw_bc_dst_bpb(hw_bc);
+    int use_mt = nvn_bc_parallel_for && (size_t)bx * by >= 4096u && by >= 8u;
+    for (uint32_t s = 0; s < z; s++) {
+        vk_hw_bc_job_t job = {hw_bc, bx, by, s, src + (size_t)s * slice, dst + (size_t)s * by * dst_row, pitch, dst_row};
+        if (use_mt) nvn_bc_parallel_for(by, vk_hw_bc_run_rows, &job);
+        else vk_hw_bc_run_rows(0, by, &job);
     }
 }

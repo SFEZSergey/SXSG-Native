@@ -258,7 +258,10 @@ static void *prewarm_thread(void *arg) {
         if (ready && ready != PIPE_PENDING) goto finished;
         VkDescriptorSetLayout dsl[5] = {0}; int nsets = 0;
         for (int s = 0; s < 3; s++) if (stg[s]) { dsl[stg[s]->set] = stg[s]->dsl; if (stg[s]->set + 1 > nsets) nsets = stg[s]->set + 1; }
+        struct timespec bt0, bt1; clock_gettime(CLOCK_MONOTONIC, &bt0);
         VkPipeline p = build_pipeline(k, vk_pipeline_layout(dsl, nsets), stg);
+        clock_gettime(CLOCK_MONOTONIC, &bt1);
+        int64_t build_us = (bt1.tv_sec - bt0.tv_sec) * 1000000ll + (bt1.tv_nsec - bt0.tv_nsec) / 1000ll;
         pthread_mutex_lock(&g_pipe_mu);
         VkPipeline had = pipe_map_get(k, kh);
         // A foreground draw may have queued this key while prewarm was building.
@@ -269,14 +272,18 @@ static void *prewarm_thread(void *arg) {
         if (p != (VkPipeline)1 && (!had || had == PIPE_PENDING)) pipe_map_put(k, kh, p);
         else if (p != (VkPipeline)1) vkDestroyPipeline(V.dev, p, NULL);
         pthread_mutex_unlock(&g_pipe_mu);
-        if (dm_android_temps || dm_android_thermal_status) {
-            int soc = -1000, bat = -1000, ts = dm_android_thermal_status ? dm_android_thermal_status() : -1;
-            if (dm_android_temps) dm_android_temps(&soc, &bat);
-            if (soc >= 68 || bat >= 38 || ts >= 2) { struct timespec sl = {0, 120000000}; nanosleep(&sl, NULL); }
-            else if (soc >= 60 || bat >= 36 || ts >= 1) { struct timespec sl = {0, 50000000}; nanosleep(&sl, NULL); }
-            else { struct timespec sl = {0, 25000000}; nanosleep(&sl, NULL); }
-        } else {
-            struct timespec sl = {0, 25000000}; nanosleep(&sl, NULL);
+        // Only apply thermal pacing when the driver actually compiled a pipeline (>= 2 ms);
+        // pipeline-cache hits (< 2 ms) finish in microseconds without heating the SoC.
+        if (build_us >= 2000) {
+            if (dm_android_temps || dm_android_thermal_status) {
+                int soc = -1000, bat = -1000, ts = dm_android_thermal_status ? dm_android_thermal_status() : -1;
+                if (dm_android_temps) dm_android_temps(&soc, &bat);
+                if (soc >= 68 || bat >= 38 || ts >= 2) { struct timespec sl = {0, 100000000}; nanosleep(&sl, NULL); }
+                else if (soc >= 60 || bat >= 36 || ts >= 1) { struct timespec sl = {0, 40000000}; nanosleep(&sl, NULL); }
+                else { struct timespec sl = {0, 10000000}; nanosleep(&sl, NULL); }
+            } else {
+                struct timespec sl = {0, 10000000}; nanosleep(&sl, NULL);
+            }
         }
 finished:;
         // Count every consumed record, including ones already built by the
@@ -310,8 +317,7 @@ static void prewarm_start(void) {
         return;
     }
     long nc = sysconf(_SC_NPROCESSORS_ONLN);
-    int sxsg = (DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull;
-    int nt = (!sxsg && nc >= 8 && vk_sys_ram_mb() > 6656) ? 2 : 1;
+    int nt = (nc >= 8 && vk_sys_ram_mb() > 6656) ? 2 : 1;
     if (pte_n > 0) nt = pte_n > 4 ? 4 : pte_n;
     VKLOG("prewarm: %zu recorded pipelines on %d threads", g_pw_n, nt);
     for (int i = 0; i < nt; i++) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, prewarm_thread, NULL); pthread_attr_destroy(&a); }

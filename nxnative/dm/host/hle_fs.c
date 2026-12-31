@@ -776,6 +776,12 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         if (r == 0) break;
         got += r;
     }
+#if defined(__ANDROID__) && defined(POSIX_FADV_WILLNEED)
+    if (got >= (256u << 10) && got == sz) {
+        off_t ra = (off_t)(got > (1u << 20) ? (1u << 20) : got);
+        posix_fadvise((int)h, (off_t)off + (off_t)got, ra, POSIX_FADV_WILLNEED);
+    }
+#endif
     *out = got;
     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
         static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)

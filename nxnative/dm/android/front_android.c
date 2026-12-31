@@ -3419,6 +3419,9 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         setenv("DM_VK_FP16_CS", "0", 0);
         setenv("DM_SXS_FAST_SSSS", "1", 0);
         setenv("DM_SXS_FAST_AO", "1", 0);
+        // Fast read-only RomFS directory fd + one-time entry count caching (reduces CRI CPK/PAC open latency).
+        setenv("DM_FS_RO_DIRFD", "1", 0);
+        setenv("DM_FS_RO_DIRCOUNT_ONCE", "1", 0);
         if (sxsg_sys_ram_mb() <= 4608ull) {
             setenv("DM_VK_SWAP_IMAGES", "2", 0);
             setenv("DM_VK_SUB_SLOTS", "3", 0);   // fewer in-flight Vulkan submissions on 4 GB devices
@@ -3484,6 +3487,9 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
       if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull) {
           long max_mhz = sxsg_cpu_max_mhz();
           int low_clock = max_mhz > 0 && max_mhz < 2600;
+          if (!low_clock && sysconf(_SC_NPROCESSORS_ONLN) >= 8 && sxsg_sys_ram_mb() > 6656ull) {
+              setenv("DM_VK_MT_REPLAY", "1", 0);
+          }
           if (g_program_index == 1) {
               // Sonic Generations (HE1 forward renderer): relax fragment math to FP16 on mid/low SoCs and all Arm Mali GPUs
               // (incl. Mali-G720 for 2x Valhall ALU & lower register pressure), while flagship Adreno keeps FP32.
