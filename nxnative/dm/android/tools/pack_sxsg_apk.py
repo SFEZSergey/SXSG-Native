@@ -193,10 +193,11 @@ def main() -> int:
         icon = args.icons_dir / "icon.png"
         icon_fg = args.icons_dir / "icon_fg.png"
         icon_bg = args.icons_dir / "icon_bg.png"
-        if icon.is_file():
-            cmd += ["--icon", str(icon)]
-            if icon_fg.is_file() and icon_bg.is_file():
-                cmd += ["--icon-fg", str(icon_fg), "--icon-bg", str(icon_bg)]
+        if not icon.is_file():
+            raise SystemExit(f"Missing required app icon: {icon}")
+        cmd += ["--icon", str(icon)]
+        if icon_fg.is_file() and icon_bg.is_file():
+            cmd += ["--icon-fg", str(icon_fg), "--icon-bg", str(icon_bg)]
         for aname, apath in assets:
             cmd += ["--asset", f"{aname}={apath}"]
         for so in extra_sos + [cxx_so]:
