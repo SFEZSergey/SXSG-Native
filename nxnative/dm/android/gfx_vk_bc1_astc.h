@@ -1,11 +1,18 @@
-// Direct BC1 (DXT1) -> ASTC 4x4 block transcoder for GPUs without native BC
-// support (Arm Mali, PowerVR) that support hardware ASTC LDR.
-// - Opaque 4-color BC1 (c0 > c1): exact lossless ASTC 4x4 single-plane CEM 8
-//   (block mode 0x042: 4x4 weight grid, 2-bit weights, 8-bit direct RGB endpoints).
-// - 3-color BC1 (c0 <= c1) without punch-through texels: ASTC 4x4 CEM 8.
-// - 3-color BC1_RGBA (c0 <= c1) with punch-through alpha (idx == 3): ASTC 4x4
-//   dual-plane CEM 12 (block mode 0x441: 4x4 1-bit weights, CCS=3 Alpha, 8-bit
-//   direct RGBA endpoints), preserving exact 1-bit transparency.
+// Direct BC1/BC3 -> ASTC 4x4 and BC4/BC5 -> ETC2/EAC block transcoders for GPUs
+// without native BC support (Arm Mali, PowerVR) that support hardware ASTC / ETC2.
+//
+// - BC1 (DXT1) -> ASTC 4x4:
+//   * Opaque 4-color (c0 > c1): exact lossless single-plane CEM 8 (mode 0x042).
+//   * 3-color (c0 <= c1) opaque: single-plane CEM 8 (mode 0x042).
+//   * 3-color BC1_RGBA with punch-through alpha (idx == 3): dual-plane CEM 12
+//     (mode 0x441, 1-bit weights, CCS=3 Alpha, 8-bit direct RGBA endpoints).
+// - BC3 (DXT5) -> ASTC 4x4:
+//   * Constant alpha == 255: exact single-plane CEM 8 (mode 0x042).
+//   * Constant alpha < 255: exact single-plane CEM 12 (mode 0x042, 8-bit RGBA).
+//   * Variable alpha: dual-plane CEM 12 (mode 0x442, 2-bit RGB + 2-bit Alpha
+//     weights, CCS=3 Alpha, BISE range 0..47 trit+4-bit RGBA endpoints in 45 bits).
+// - BC4 / BC5 -> ETC2 EAC_R11 / EAC_R11G11 (UNORM & SNORM):
+//   * 1:1 block size (8 B/block BC4, 16 B/block BC5), 2x less VRAM/BW for BC5.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -23,6 +30,39 @@ static inline uint32_t vk_bitrev32(uint32_t x) {
 #endif
 }
 
+static inline uint64_t vk_bitrev64(uint64_t x) {
+#if defined(__clang__)
+    return __builtin_bitreverse64(x);
+#else
+    return ((uint64_t)vk_bitrev32((uint32_t)x) << 32) | (uint64_t)vk_bitrev32((uint32_t)(x >> 32));
+#endif
+}
+
+// Encode 5 trits (t0..t4 in 0..2) into 8-bit ASTC BISE trit block T[7:0] per Khronos ASTC spec.
+static inline uint8_t vk_astc_pack_5trits(unsigned t0, unsigned t1, unsigned t2, unsigned t3, unsigned t4) {
+    unsigned C;
+    if (t2 == 2u) {
+        if (t1 == 2u) C = (3u << 2) | t0;                          // C[3:2]=11, C[1:0]=t0 (t0!=3)
+        else          C = (t1 << 4) | ((t0 & 2u) << 2) | ((t0 & 1u) << 2) | 3u;
+    } else {
+        C = (t2 << 4) | (t1 << 2) | t0;
+    }
+    // Fix t2==2, t1!=2 encoding: C[1:0]=3, C[4]=t1, C[3:2] = t0==0?0 : t0==1?1 : 2 (C[3], C[2]&~C[3] -> 00=0, 01=1, 10=2)
+    if (t2 == 2u && t1 != 2u)
+        C = (t1 << 4) | (t0 << 2) | 3u;
+
+    if (t4 == 2u && t3 == 2u) {
+        // T[4:2] = 7, C = {T[7:5], T[1:0]}
+        return (uint8_t)(((C & 0x1cu) << 3) | (7u << 2) | (C & 3u));
+    }
+    if (t4 == 2u) {
+        // T[4:0] = C, T[6:5] = 3, T[7] = t3
+        return (uint8_t)((t3 << 7) | (3u << 5) | C);
+    }
+    // T[4:0] = C, T[6:5] = t3, T[7] = t4
+    return (uint8_t)((t4 << 7) | (t3 << 5) | C);
+}
+
 static inline void vk_bc1_block_to_astc4x4(int is_rgba, const uint8_t src[8], uint8_t dst[16]) {
     uint16_t c0, c1;
     uint32_t idx;
@@ -37,8 +77,6 @@ static inline void vk_bc1_block_to_astc4x4(int is_rgba, const uint8_t src[8], ui
     uint32_t g1 = (c1 >> 5) & 63u;  g1 = (g1 << 2) | (g1 >> 4);
     uint32_t b1 = c1 & 31u;         b1 = (b1 << 3) | (b1 >> 2);
 
-    // ASTC CEM 8 / CEM 12 triggers blue-contraction when v1+v3+v5 < v0+v2+v4.
-    // Keep r1+g1+b1 >= r0+g0+b0 by swapping endpoints and flipping weights.
     int swapped = 0;
     if (r1 + g1 + b1 < r0 + g0 + b0) {
         uint32_t t;
@@ -56,8 +94,6 @@ static inline void vk_bc1_block_to_astc4x4(int is_rgba, const uint8_t src[8], ui
 
     uint64_t lo, hi;
     if (c0 <= c1 && is_rgba && has_idx3) {
-        // Dual-plane ASTC 4x4: block mode 0x441 (D=1, H=0, W=4, H=4, R=2 -> 1-bit weights),
-        // 1 partition, CEM 12 (LDR RGBA direct, 8x8-bit endpoints), CCS=3 (Alpha on plane 1).
         lo = 0x18441ull |
              ((uint64_t)r0 << 17) | ((uint64_t)r1 << 25) |
              ((uint64_t)g0 << 33) | ((uint64_t)g1 << 41) |
@@ -79,8 +115,6 @@ static inline void vk_bc1_block_to_astc4x4(int is_rgba, const uint8_t src[8], ui
         }
         hi |= (uint64_t)vk_bitrev32(w32) << 32;
     } else {
-        // Single-plane ASTC 4x4: block mode 0x042 (D=0, H=0, W=4, H=4, R=4 -> 2-bit weights),
-        // 1 partition, CEM 8 (LDR RGB direct, 6x8-bit endpoints, alpha = 255).
         static const uint32_t lut4_norm[4] = {0u, 3u, 1u, 2u};
         static const uint32_t lut4_swap[4] = {3u, 0u, 2u, 1u};
         static const uint32_t lut3_norm[4] = {0u, 3u, 1u, 0u};
@@ -105,6 +139,251 @@ static inline void vk_bc1_block_to_astc4x4(int is_rgba, const uint8_t src[8], ui
     memcpy(dst + 8, &hi, 8);
 }
 
+static inline void vk_bc3_block_to_astc4x4(const uint8_t src[16], uint8_t dst[16]) {
+    // 1. Decode BC4 alpha block (bytes 0..7)
+    uint32_t a0 = src[0], a1 = src[1];
+    uint32_t apal[8];
+    apal[0] = a0; apal[1] = a1;
+    if (a0 > a1) {
+        apal[2] = (6u * a0 + 1u * a1 + 3u) / 7u;
+        apal[3] = (5u * a0 + 2u * a1 + 3u) / 7u;
+        apal[4] = (4u * a0 + 3u * a1 + 3u) / 7u;
+        apal[5] = (3u * a0 + 4u * a1 + 3u) / 7u;
+        apal[6] = (2u * a0 + 5u * a1 + 3u) / 7u;
+        apal[7] = (1u * a0 + 6u * a1 + 3u) / 7u;
+    } else {
+        apal[2] = (4u * a0 + 1u * a1 + 2u) / 5u;
+        apal[3] = (3u * a0 + 2u * a1 + 2u) / 5u;
+        apal[4] = (2u * a0 + 3u * a1 + 2u) / 5u;
+        apal[5] = (1u * a0 + 4u * a1 + 2u) / 5u;
+        apal[6] = 0u;
+        apal[7] = 255u;
+    }
+    uint64_t abits = 0;
+    memcpy(&abits, src + 2, 6);
+    uint32_t aval[16], amin = 255u, amax = 0u;
+    for (int i = 0; i < 16; i++) {
+        uint32_t v = apal[(abits >> (3 * i)) & 7u];
+        aval[i] = v;
+        if (v < amin) amin = v;
+        if (v > amax) amax = v;
+    }
+
+    // Fast exact paths when alpha is constant across the 4x4 block.
+    if (amin == amax) {
+        if (amin == 255u) {
+            vk_bc1_block_to_astc4x4(0, src + 8, dst);
+            return;
+        }
+        uint16_t c0, c1; uint32_t idx;
+        memcpy(&c0, src + 8, 2); memcpy(&c1, src + 10, 2); memcpy(&idx, src + 12, 4);
+        uint32_t r0 = (c0 >> 11) & 31u; r0 = (r0 << 3) | (r0 >> 2);
+        uint32_t g0 = (c0 >> 5) & 63u;  g0 = (g0 << 2) | (g0 >> 4);
+        uint32_t b0 = c0 & 31u;         b0 = (b0 << 3) | (b0 >> 2);
+        uint32_t r1 = (c1 >> 11) & 31u; r1 = (r1 << 3) | (r1 >> 2);
+        uint32_t g1 = (c1 >> 5) & 63u;  g1 = (g1 << 2) | (g1 >> 4);
+        uint32_t b1 = c1 & 31u;         b1 = (b1 << 3) | (b1 >> 2);
+        int swapped = 0;
+        if (r1 + g1 + b1 < r0 + g0 + b0) {
+            uint32_t t; t = r0; r0 = r1; r1 = t; t = g0; g0 = g1; g1 = t; t = b0; b0 = b1; b1 = t; swapped = 1;
+        }
+        static const uint32_t lut4_norm[4] = {0u, 3u, 1u, 2u};
+        static const uint32_t lut4_swap[4] = {3u, 0u, 2u, 1u};
+        const uint32_t *lut = swapped ? lut4_swap : lut4_norm;
+        // Single-plane mode 0x042, 1 partition, CEM 12 (LDR RGBA direct, 8x8-bit endpoints)
+        uint64_t lo = 0x18042ull |
+                      ((uint64_t)r0 << 17) | ((uint64_t)r1 << 25) |
+                      ((uint64_t)g0 << 33) | ((uint64_t)g1 << 41) |
+                      ((uint64_t)b0 << 49) | ((uint64_t)b1 << 57);
+        uint64_t hi = (uint64_t)(b1 >> 7) | ((uint64_t)amin << 1) | ((uint64_t)amin << 9);
+        uint32_t w32 = 0;
+        for (int i = 0; i < 16; i++) w32 |= lut[(idx >> (2 * i)) & 3u] << (2 * i);
+        hi |= (uint64_t)vk_bitrev32(w32) << 32;
+        memcpy(dst, &lo, 8); memcpy(dst + 8, &hi, 8);
+        return;
+    }
+
+    // Variable alpha: ASTC 4x4 Dual-Plane mode 0x442 (D=1, H=0, W=4, H=4, R=4 -> 2-bit RGB + 2-bit Alpha weights),
+    // 1 partition, CEM 12 (LDR RGBA direct), CCS=3 (Alpha on plane 1), 8 endpoints in 45 bits (BISE range 0..47: trit + 4 bits).
+    uint16_t c0, c1; uint32_t idx;
+    memcpy(&c0, src + 8, 2); memcpy(&c1, src + 10, 2); memcpy(&idx, src + 12, 4);
+    uint32_t r0 = (c0 >> 11) & 31u; r0 = (r0 << 3) | (r0 >> 2);
+    uint32_t g0 = (c0 >> 5) & 63u;  g0 = (g0 << 2) | (g0 >> 4);
+    uint32_t b0 = c0 & 31u;         b0 = (b0 << 3) | (b0 >> 2);
+    uint32_t r1 = (c1 >> 11) & 31u; r1 = (r1 << 3) | (r1 >> 2);
+    uint32_t g1 = (c1 >> 5) & 63u;  g1 = (g1 << 2) | (g1 >> 4);
+    uint32_t b1 = c1 & 31u;         b1 = (b1 << 3) | (b1 >> 2);
+
+    // Quantize to 0..47 first so the blue-contraction check (q1+q3+q5 >= q0+q2+q4) matches post-quantization values.
+    uint32_t q[8];
+    q[0] = (r0 * 47u + 127u) / 255u; q[1] = (r1 * 47u + 127u) / 255u;
+    q[2] = (g0 * 47u + 127u) / 255u; q[3] = (g1 * 47u + 127u) / 255u;
+    q[4] = (b0 * 47u + 127u) / 255u; q[5] = (b1 * 47u + 127u) / 255u;
+    q[6] = (amin * 47u + 127u) / 255u; q[7] = (amax * 47u + 127u) / 255u;
+
+    int swapped = 0;
+    if (q[1] + q[3] + q[5] < q[0] + q[2] + q[4]) {
+        uint32_t t;
+        t = q[0]; q[0] = q[1]; q[1] = t;
+        t = q[2]; q[2] = q[3]; q[3] = t;
+        t = q[4]; q[4] = q[5]; q[5] = t;
+        swapped = 1;
+    }
+
+    uint32_t T0 = vk_astc_pack_5trits(q[0] >> 4, q[1] >> 4, q[2] >> 4, q[3] >> 4, q[4] >> 4);
+    uint32_t T1 = vk_astc_pack_5trits(q[5] >> 4, q[6] >> 4, q[7] >> 4, 0u, 0u);
+
+    // Pack 45-bit BISE endpoint stream (28 bits for q[0..4] + 17 bits for q[5..7]) into ep (bits 0..44)
+    uint64_t ep = 0;
+    ep |= (uint64_t)(q[0] & 15u) << 0;
+    ep |= (uint64_t)(T0 & 3u) << 4;
+    ep |= (uint64_t)(q[1] & 15u) << 6;
+    ep |= (uint64_t)((T0 >> 2) & 3u) << 10;
+    ep |= (uint64_t)(q[2] & 15u) << 12;
+    ep |= (uint64_t)((T0 >> 4) & 1u) << 16;
+    ep |= (uint64_t)(q[3] & 15u) << 17;
+    ep |= (uint64_t)((T0 >> 5) & 3u) << 21;
+    ep |= (uint64_t)(q[4] & 15u) << 23;
+    ep |= (uint64_t)((T0 >> 7) & 1u) << 27;
+    // Second trit block (3 values: 17 bits at 28..44)
+    ep |= (uint64_t)(q[5] & 15u) << 28;
+    ep |= (uint64_t)(T1 & 3u) << 32;
+    ep |= (uint64_t)(q[6] & 15u) << 34;
+    ep |= (uint64_t)((T1 >> 2) & 3u) << 38;
+    ep |= (uint64_t)(q[7] & 15u) << 40;
+    ep |= (uint64_t)((T1 >> 4) & 1u) << 44;
+
+    // Header (0..16): mode 0x442 | (CEM 12 << 13) = 0x18442; endpoints (17..61); CCS=3 (62..63)
+    uint64_t lo = 0x18442ull | (ep << 17) | (3ull << 62);
+
+    static const uint32_t lut4_norm[4] = {0u, 3u, 1u, 2u};
+    static const uint32_t lut4_swap[4] = {3u, 0u, 2u, 1u};
+    const uint32_t *lut = swapped ? lut4_swap : lut4_norm;
+    uint32_t arange = amax - amin;
+    uint32_t ahalf = arange >> 1;
+    uint64_t w64 = 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t wr = lut[(idx >> (2 * i)) & 3u];
+        uint64_t wa = ((aval[i] - amin) * 3u + ahalf) / arange;
+        if (wa > 3u) wa = 3u;
+        w64 |= (wr | (wa << 2)) << (4 * i);
+    }
+    uint64_t hi = vk_bitrev64(w64);
+
+    memcpy(dst, &lo, 8);
+    memcpy(dst + 8, &hi, 8);
+}
+
+// Direct BC4 -> ETC2 EAC_R11 (UNORM or SNORM), 8 bytes -> 8 bytes.
+static inline void vk_bc4_block_to_eac_r11(int is_signed, const uint8_t src[8], uint8_t dst[8]) {
+    int32_t pal[8];
+    if (is_signed) {
+        int32_t a0 = (int8_t)src[0], a1 = (int8_t)src[1];
+        if (a0 == -128) a0 = -127;
+        if (a1 == -128) a1 = -127;
+        pal[0] = a0; pal[1] = a1;
+        if (a0 > a1) {
+            pal[2] = (6 * a0 + 1 * a1) / 7;
+            pal[3] = (5 * a0 + 2 * a1) / 7;
+            pal[4] = (4 * a0 + 3 * a1) / 7;
+            pal[5] = (3 * a0 + 4 * a1) / 7;
+            pal[6] = (2 * a0 + 5 * a1) / 7;
+            pal[7] = (1 * a0 + 6 * a1) / 7;
+        } else {
+            pal[2] = (4 * a0 + 1 * a1) / 5;
+            pal[3] = (3 * a0 + 2 * a1) / 5;
+            pal[4] = (2 * a0 + 3 * a1) / 5;
+            pal[5] = (1 * a0 + 4 * a1) / 5;
+            pal[6] = -127;
+            pal[7] = 127;
+        }
+    } else {
+        int32_t a0 = src[0], a1 = src[1];
+        pal[0] = a0; pal[1] = a1;
+        if (a0 > a1) {
+            pal[2] = (6 * a0 + 1 * a1 + 3) / 7;
+            pal[3] = (5 * a0 + 2 * a1 + 3) / 7;
+            pal[4] = (4 * a0 + 3 * a1 + 3) / 7;
+            pal[5] = (3 * a0 + 4 * a1 + 3) / 7;
+            pal[6] = (2 * a0 + 5 * a1 + 3) / 7;
+            pal[7] = (1 * a0 + 6 * a1 + 3) / 7;
+        } else {
+            pal[2] = (4 * a0 + 1 * a1 + 2) / 5;
+            pal[3] = (3 * a0 + 2 * a1 + 2) / 5;
+            pal[4] = (2 * a0 + 3 * a1 + 2) / 5;
+            pal[5] = (1 * a0 + 4 * a1 + 2) / 5;
+            pal[6] = 0;
+            pal[7] = 255;
+        }
+    }
+
+    uint64_t bbits = 0;
+    memcpy(&bbits, src + 2, 6);
+    int32_t lo = 256, hi = -256;
+    uint8_t idx16[16];
+    for (int i = 0; i < 16; i++) {
+        uint8_t k = (uint8_t)((bbits >> (3 * i)) & 7u);
+        idx16[i] = k;
+        int32_t v = pal[k];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+
+    uint64_t word = 0;
+    if (lo == hi) {
+        // Constant block: table 13 has modifier 0 at index 4, mult=0 -> exact base codeword.
+        uint8_t base = is_signed ? (uint8_t)(int8_t)lo : (uint8_t)lo;
+        word = ((uint64_t)base << 56) | (13ull << 48) | 0x924924924924ull; // 16 x (4 = 0b100)
+    } else {
+        // Table 15: {-3,-5,-7,-9, 2,4,6,8} (span 17, near-uniform); Table 1: {-3,-7,-10,-13, 2,6,9,12} (span 25, full 0..255).
+        static const int8_t tab15[8] = {-3, -5, -7, -9, 2, 4, 6, 8};
+        static const int8_t tab1[8]  = {-3, -7, -10, -13, 2, 6, 9, 12};
+        int32_t range = hi - lo;
+        int use_t1 = range > 238;
+        const int8_t *tab = use_t1 ? tab1 : tab15;
+        uint32_t t_idx = use_t1 ? 1u : 15u;
+        int32_t span = use_t1 ? 25 : 17;
+        int32_t mult = (range + (span >> 1)) / span;
+        if (mult < 1) mult = 1;
+        if (mult > 15) mult = 15;
+        int32_t base_i = (lo + hi + mult) >> 1;
+        int32_t bmin = is_signed ? -127 : 0, bmax = is_signed ? 127 : 255;
+        if (base_i < bmin) base_i = bmin;
+        if (base_i > bmax) base_i = bmax;
+
+        int32_t cand[8];
+        for (int j = 0; j < 8; j++) {
+            int32_t c = base_i + (int32_t)tab[j] * mult;
+            if (c < bmin) c = bmin;
+            if (c > bmax) c = bmax;
+            cand[j] = c;
+        }
+        uint8_t lut[8];
+        for (int k = 0; k < 8; k++) {
+            int32_t target = pal[k], best_d = 10000;
+            uint8_t best_j = 0;
+            for (int j = 0; j < 8; j++) {
+                int32_t d = target - cand[j];
+                if (d < 0) d = -d;
+                if (d < best_d) { best_d = d; best_j = (uint8_t)j; }
+            }
+            lut[k] = best_j;
+        }
+
+        uint8_t base = is_signed ? (uint8_t)(int8_t)base_i : (uint8_t)base_i;
+        word = ((uint64_t)base << 56) | ((uint64_t)mult << 52) | ((uint64_t)t_idx << 48);
+        // EAC pixels are column-major (x*4 + y), MSB-first in bits 47..0.
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                uint64_t ei = lut[idx16[y * 4 + x]];
+                word |= ei << (45 - 3 * (x * 4 + y));
+            }
+        }
+    }
+    uint64_t be = __builtin_bswap64(word);
+    memcpy(dst, &be, 8);
+}
+
 static inline void vk_bc1_to_astc4x4_slices(int is_rgba, const uint8_t *src, size_t pitch, size_t slice,
                                             uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) {
     uint32_t bx = (w + 3u) / 4u, by = (h + 3u) / 4u;
@@ -117,5 +396,71 @@ static inline void vk_bc1_to_astc4x4_slices(int is_rgba, const uint8_t *src, siz
             for (uint32_t x = 0; x < bx; x++)
                 vk_bc1_block_to_astc4x4(is_rgba, sr + (size_t)x * 8u, dr + (size_t)x * 16u);
         }
+    }
+}
+
+static inline void vk_bc3_to_astc4x4_slices(const uint8_t *src, size_t pitch, size_t slice,
+                                            uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) {
+    uint32_t bx = (w + 3u) / 4u, by = (h + 3u) / 4u;
+    size_t dst_row = (size_t)bx * 16u;
+    for (uint32_t s = 0; s < z; s++) {
+        const uint8_t *sp = src + (size_t)s * slice;
+        for (uint32_t y = 0; y < by; y++) {
+            const uint8_t *sr = sp + (size_t)y * pitch;
+            uint8_t *dr = dst + ((size_t)s * by + y) * dst_row;
+            for (uint32_t x = 0; x < bx; x++)
+                vk_bc3_block_to_astc4x4(sr + (size_t)x * 16u, dr + (size_t)x * 16u);
+        }
+    }
+}
+
+static inline void vk_bc4_to_eac_slices(int is_signed, const uint8_t *src, size_t pitch, size_t slice,
+                                        uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) {
+    uint32_t bx = (w + 3u) / 4u, by = (h + 3u) / 4u;
+    size_t dst_row = (size_t)bx * 8u;
+    for (uint32_t s = 0; s < z; s++) {
+        const uint8_t *sp = src + (size_t)s * slice;
+        for (uint32_t y = 0; y < by; y++) {
+            const uint8_t *sr = sp + (size_t)y * pitch;
+            uint8_t *dr = dst + ((size_t)s * by + y) * dst_row;
+            for (uint32_t x = 0; x < bx; x++)
+                vk_bc4_block_to_eac_r11(is_signed, sr + (size_t)x * 8u, dr + (size_t)x * 8u);
+        }
+    }
+}
+
+static inline void vk_bc5_to_eac_slices(int is_signed, const uint8_t *src, size_t pitch, size_t slice,
+                                        uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) {
+    uint32_t bx = (w + 3u) / 4u, by = (h + 3u) / 4u;
+    size_t dst_row = (size_t)bx * 16u;
+    for (uint32_t s = 0; s < z; s++) {
+        const uint8_t *sp = src + (size_t)s * slice;
+        for (uint32_t y = 0; y < by; y++) {
+            const uint8_t *sr = sp + (size_t)y * pitch;
+            uint8_t *dr = dst + ((size_t)s * by + y) * dst_row;
+            for (uint32_t x = 0; x < bx; x++) {
+                const uint8_t *sb = sr + (size_t)x * 16u;
+                uint8_t *db = dr + (size_t)x * 16u;
+                vk_bc4_block_to_eac_r11(is_signed, sb, db);
+                vk_bc4_block_to_eac_r11(is_signed, sb + 8, db + 8);
+            }
+        }
+    }
+}
+
+// Unified dispatch for hw_bc: 1=BC1_RGB->ASTC, 2=BC1_RGBA->ASTC, 3=BC3->ASTC, 4=BC4_U->EAC, 5=BC4_S->EAC, 6=BC5_U->EAC, 7=BC5_S->EAC
+static inline size_t vk_hw_bc_dst_bpb(uint8_t hw_bc) {
+    return (hw_bc == 4u || hw_bc == 5u) ? 8u : 16u;
+}
+static inline void vk_hw_bc_transcode(uint8_t hw_bc, const uint8_t *src, size_t pitch, size_t slice,
+                                      uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) {
+    switch (hw_bc) {
+    case 1: vk_bc1_to_astc4x4_slices(0, src, pitch, slice, w, h, z, dst); break;
+    case 2: vk_bc1_to_astc4x4_slices(1, src, pitch, slice, w, h, z, dst); break;
+    case 3: vk_bc3_to_astc4x4_slices(src, pitch, slice, w, h, z, dst); break;
+    case 4: vk_bc4_to_eac_slices(0, src, pitch, slice, w, h, z, dst); break;
+    case 5: vk_bc4_to_eac_slices(1, src, pitch, slice, w, h, z, dst); break;
+    case 6: vk_bc5_to_eac_slices(0, src, pitch, slice, w, h, z, dst); break;
+    case 7: vk_bc5_to_eac_slices(1, src, pitch, slice, w, h, z, dst); break;
     }
 }

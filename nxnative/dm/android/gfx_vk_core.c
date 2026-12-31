@@ -369,7 +369,7 @@ void vk_init(void) {
     V.has_u8 = v14 || (u8_ext != NULL && fu8.indexTypeUint8);
     if (!V.has_u8) VKLOG("no uint8 index buffers (%s): uint8 draws widened to uint16 on the CPU", u8_ext ? u8_ext : "no index_type_uint8 extension");
     V.has_dtiming = has_ext(ex, ne, "VK_GOOGLE_display_timing");   // frame pacing on the display (gfx_vk_present.c pace_*)
-    V.has_bc = ff.features.textureCompressionBC; V.has_astc = ff.features.textureCompressionASTC_LDR; V.has_gs = ff.features.geometryShader;
+    V.has_bc = ff.features.textureCompressionBC; V.has_astc = ff.features.textureCompressionASTC_LDR; V.has_etc2 = ff.features.textureCompressionETC2; V.has_gs = ff.features.geometryShader;
     V.has_gs_pointsize = ff.features.shaderTessellationAndGeometryPointSize;
     { int f16_ok = v12 ? f12.shaderFloat16 : featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES)[0];
       int sc_ok = v12 ? f12.scalarBlockLayout : featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES)[0];
@@ -451,9 +451,9 @@ void vk_init(void) {
     { void vk_dq_init(void); vk_dq_init(); }   // DM_VK_MT_REPLAY: the vkCmd* calls through the recorder thread (gfx_vk_dq.c)
     vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);
     size_t dn = pcache_load(); free(ex);
-    VKLOG("%s, Vulkan %u.%u, driver %#x; timeline semaphores %s, attachment store-op NONE %s, BC %s, ASTC %s, geometry shaders %s, nullDescriptor %s, custom border colours %s, depth clip control %s, transform feedback %s; pipeline cache %zu bytes",
+    VKLOG("%s, Vulkan %u.%u, driver %#x; timeline semaphores %s, attachment store-op NONE %s, BC %s, ASTC %s, ETC2 %s, geometry shaders %s, nullDescriptor %s, custom border colours %s, depth clip control %s, transform feedback %s; pipeline cache %zu bytes",
           V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion), V.props.driverVersion, V.has_timeline ? "yes" : "no (fences)",
-          V.has_store_none ? "yes" : "no", V.has_bc ? "yes" : "no (decoded on the CPU)", V.has_astc ? "yes" : "no", V.has_gs ? "yes" : "no", V.has_robust2 ? "yes" : "no", V.has_custom_border ? "yes" : "no", V.has_depth_clip_ctl ? "yes" : "no", V.has_xfb ? "yes" : "no", dn);
+          V.has_store_none ? "yes" : "no", V.has_bc ? "yes" : "no (decoded on the CPU)", V.has_astc ? "yes" : "no", V.has_etc2 ? "yes" : "no", V.has_gs ? "yes" : "no", V.has_robust2 ? "yes" : "no", V.has_custom_border ? "yes" : "no", V.has_depth_clip_ctl ? "yes" : "no", V.has_xfb ? "yes" : "no", dn);
     VKLOG("system RAM %llu MiB: zc_chunk %llu MiB, sub_slots %d, scratch_blk %llu MiB",
           (unsigned long long)vk_sys_ram_mb(),
           (unsigned long long)(zc_chunk_size() >> 20),

@@ -65,6 +65,14 @@ int vk_is_mali_low(void) {
            strstr(n, "G52") != NULL || strstr(n, "G57") != NULL;
 }
 
+int vk_is_mali_high(void) {
+    if (!vk_is_mali() || vk_is_mali_low()) return 0;
+    const char *n = g_vk_gpu.dev_name;
+    return strstr(n, "Immortalis") != NULL || strstr(n, "G710") != NULL ||
+           strstr(n, "G715") != NULL || strstr(n, "G720") != NULL ||
+           strstr(n, "G725") != NULL || strstr(n, "G925") != NULL;
+}
+
 int vk_is_adreno6xx(void) {
     if (g_vk_gpu.vendor != VENDOR_QUALCOMM) return 0;
     if (((g_vk_gpu.device >> 24) & 0xffu) == 6u) return 1;

@@ -60,14 +60,14 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
                                     r.imageSubresource.mipLevel, c->r.xoffset, c->r.yoffset,
                                     &ov_pitch, &ov_bytes);
     }
-    if (f->astc_bc) {
+    if (f->hw_bc) {
         uint32_t w = (uint32_t)c->r.width, h = (uint32_t)(c->r.height ? c->r.height : 1), nz = (uint32_t)depth;
         const uint8_t *bc_src = (const uint8_t *)(uintptr_t)c->src;
         size_t pitch = S.row_stride > 0 ? (size_t)S.row_stride : (size_t)((w + 3u) / 4u) * f->bpb;
         size_t slice = S.image_stride > 0 ? (size_t)S.image_stride : pitch * ((h + 3u) / 4u);
-        size_t out = (size_t)((w + 3u) / 4u) * ((h + 3u) / 4u) * 16u;
+        size_t out = (size_t)((w + 3u) / 4u) * ((h + 3u) / 4u) * vk_hw_bc_dst_bpb(f->hw_bc);
         VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(out * nz, 16, &sb, &so);
-        vk_bc1_to_astc4x4_slices(f->dec == 2, bc_src, pitch, slice, w, h, nz, p);
+        vk_hw_bc_transcode(f->hw_bc, bc_src, pitch, slice, w, h, nz, p);
         r.bufferOffset = so; r.bufferRowLength = 0; r.bufferImageHeight = 0;
         vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
     } else if (f->dec) {   // a BC format the device lacks (gfx_vk_tex.c bc_decode): the blocks decoded on the CPU from the buffer's memory as the replay reaches the copy

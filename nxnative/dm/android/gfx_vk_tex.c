@@ -317,6 +317,22 @@ static int bc1_astc_on(void) {
     }
     return on;
 }
+static int bc3_astc_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_BC3_ASTC");
+        on = V.has_astc && !(e && !atoi(e));
+    }
+    return on;
+}
+static int bc45_eac_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_BC45_EAC");
+        on = V.has_etc2 && !(e && !atoi(e));
+    }
+    return on;
+}
 // BC decoded on the CPU: what each BC format decodes into (dec 1 BC1 RGB, 2 BC1, 3 BC2, 4 BC3, 5 / 6 BC4 unsigned / signed, 7 / 8 BC5, 9 / 10 BC6H unsigned / signed, 11 BC7)
 static void bc_target(vkfmt_t *o) {
     int srgb = o->vk == VK_FORMAT_BC1_RGB_SRGB_BLOCK || o->vk == VK_FORMAT_BC1_RGBA_SRGB_BLOCK || o->vk == VK_FORMAT_BC2_SRGB_BLOCK || o->vk == VK_FORMAT_BC3_SRGB_BLOCK || o->vk == VK_FORMAT_BC7_SRGB_BLOCK;
@@ -325,18 +341,33 @@ static void bc_target(vkfmt_t *o) {
     switch (o->vk) {
     case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
         o->dec = 1;
-        if (bc1_astc_on()) { o->vk = astc; o->dbpp = 0; o->astc_bc = 1; } else { o->vk = rgba; o->dbpp = 4; }
+        if (bc1_astc_on()) { o->vk = astc; o->dbpp = 0; o->hw_bc = 1; } else { o->vk = rgba; o->dbpp = 4; }
         break;
     case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
         o->dec = 2;
-        if (bc1_astc_on()) { o->vk = astc; o->dbpp = 0; o->astc_bc = 1; } else { o->vk = rgba; o->dbpp = 4; }
+        if (bc1_astc_on()) { o->vk = astc; o->dbpp = 0; o->hw_bc = 2; } else { o->vk = rgba; o->dbpp = 4; }
         break;
     case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK: o->dec = 3; o->vk = rgba; o->dbpp = 4; break;
-    case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: o->dec = 4; o->vk = rgba; o->dbpp = 4; break;
-    case VK_FORMAT_BC4_UNORM_BLOCK: o->dec = 5; o->vk = VK_FORMAT_R8_UNORM; o->dbpp = 1; break;
-    case VK_FORMAT_BC4_SNORM_BLOCK: o->dec = 6; o->vk = VK_FORMAT_R8_SNORM; o->dbpp = 1; break;
-    case VK_FORMAT_BC5_UNORM_BLOCK: o->dec = 7; o->vk = VK_FORMAT_R8G8_UNORM; o->dbpp = 2; break;
-    case VK_FORMAT_BC5_SNORM_BLOCK: o->dec = 8; o->vk = VK_FORMAT_R8G8_SNORM; o->dbpp = 2; break;
+    case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK:
+        o->dec = 4;
+        if (bc3_astc_on()) { o->vk = astc; o->dbpp = 0; o->hw_bc = 3; } else { o->vk = rgba; o->dbpp = 4; }
+        break;
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+        o->dec = 5;
+        if (bc45_eac_on()) { o->vk = VK_FORMAT_EAC_R11_UNORM_BLOCK; o->dbpp = 0; o->hw_bc = 4; } else { o->vk = VK_FORMAT_R8_UNORM; o->dbpp = 1; }
+        break;
+    case VK_FORMAT_BC4_SNORM_BLOCK:
+        o->dec = 6;
+        if (bc45_eac_on()) { o->vk = VK_FORMAT_EAC_R11_SNORM_BLOCK; o->dbpp = 0; o->hw_bc = 5; } else { o->vk = VK_FORMAT_R8_SNORM; o->dbpp = 1; }
+        break;
+    case VK_FORMAT_BC5_UNORM_BLOCK:
+        o->dec = 7;
+        if (bc45_eac_on()) { o->vk = VK_FORMAT_EAC_R11G11_UNORM_BLOCK; o->dbpp = 0; o->hw_bc = 6; } else { o->vk = VK_FORMAT_R8G8_UNORM; o->dbpp = 2; }
+        break;
+    case VK_FORMAT_BC5_SNORM_BLOCK:
+        o->dec = 8;
+        if (bc45_eac_on()) { o->vk = VK_FORMAT_EAC_R11G11_SNORM_BLOCK; o->dbpp = 0; o->hw_bc = 7; } else { o->vk = VK_FORMAT_R8G8_SNORM; o->dbpp = 2; }
+        break;
     case VK_FORMAT_BC6H_UFLOAT_BLOCK: o->dec = 9; o->vk = VK_FORMAT_R16G16B16A16_SFLOAT; o->dbpp = 8; break;
     case VK_FORMAT_BC6H_SFLOAT_BLOCK: o->dec = 10; o->vk = VK_FORMAT_R16G16B16A16_SFLOAT; o->dbpp = 8; break;
     default: o->dec = 11; o->vk = rgba; o->dbpp = 4; break;   // BC7
@@ -437,7 +468,7 @@ static int bc_cpu_half_on(void) {
     return on;
 }
 static int bc_half_eligible(const tex_t *t, const vkfmt_t *f) {
-    if (V.has_bc || !f || !f->dec || f->astc_bc || !bc_cpu_half_on()) return 0;
+    if (V.has_bc || !f || !f->dec || f->hw_bc || !bc_cpu_half_on()) return 0;
     const nvn_texdesc *d = &t->d;
     if (d->samples > 1 || d->target == NVN_TEXTURE_TARGET_BUFFER || d->target == NVN_TEXTURE_TARGET_3D) return 0;
     if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE)) return 0;
@@ -494,10 +525,11 @@ const vkfmt_t *vk_fmt(int f) {
             o->is_int = e.kind == K_INT || e.kind == K_SINT; o->is_sint = e.kind == K_SINT; o->kind = 1;
             o->swz = (VkComponentMapping){VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, e.noalpha ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_IDENTITY};
             if (o->compressed && o->vk >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && o->vk <= VK_FORMAT_BC7_SRGB_BLOCK && !V.has_bc) {
-                // no BC on the device: transcode BC1 to hardware ASTC 4x4 where supported (1 B/px, full res), else decode on the CPU
-                VkFormat bc = o->vk; bc_target(o); o->compressed = o->astc_bc ? 1 : 0;
+                // no BC on the device: transcode BC1/BC3 to ASTC 4x4 and BC4/BC5 to EAC where supported, else decode on the CPU
+                VkFormat bc = o->vk; bc_target(o); o->compressed = o->hw_bc ? 1 : 0;
+                const char *how = o->hw_bc >= 4 ? "transcoded to EAC" : o->hw_bc ? "transcoded to ASTC 4x4" : "decoded on the CPU";
                 VKLOG("texture format %#x (VkFormat %d): the device has no BC textures, %s into VkFormat %d",
-                      f, bc, o->astc_bc ? "transcoded to ASTC 4x4" : "decoded on the CPU", o->vk);
+                      f, bc, how, o->vk);
             }
             if (o->vk >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && o->vk <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK && !V.has_astc) {
                 o->kind = 0;   // said once per format: these textures went missing with nothing in the log
@@ -755,6 +787,22 @@ static int sparse_level_mapped(const tex_t *t, const uint8_t *tmem, unsigned lv,
     if (lv_end <= lv_off) return 1;
     return nvn_sparse_mapped(t->pool, (uint64_t)(uintptr_t)tmem + layer_off + lv_off, lv_end - lv_off);
 }
+static __thread uint8_t *g_pkg_tmp;
+static __thread size_t g_pkg_tmp_cap;
+static uint8_t *pkg_tmp_get(size_t need, int *owned) {
+    if (need <= (8u << 20)) {
+        if (need > g_pkg_tmp_cap) {
+            size_t cap = need < (256u << 10) ? (256u << 10) : need;
+            uint8_t *p = realloc(g_pkg_tmp, cap);
+            if (!p) { *owned = 0; return NULL; }
+            g_pkg_tmp = p; g_pkg_tmp_cap = cap;
+        }
+        *owned = 0;
+        return g_pkg_tmp;
+    }
+    *owned = 1;
+    return malloc(need);
+}
 static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
     pkg_upload_(im, t, f);
@@ -805,11 +853,11 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
                 int mapped = (!is_sparse || miss == 0) ? 1 : sparse_level_mapped(t, tmem, slv, ly);
                 if (!mapped) lv_mapped = 0;
                 if (is_sparse && !mapped && lv < 32 && (im->pkg_mip_valid & (1u << lv))) continue;
-                uint8_t *blocks = malloc(slab);
+                int owned = 0; uint8_t *blocks = pkg_tmp_get(slab, &owned);
                 if (!blocks) { free(copy); return; }
-                if (nvn_deswizzle(&t->d, slv, ly, mem, blocks, pitch)) { free(blocks); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+                if (nvn_deswizzle(&t->d, slv, ly, mem, blocks, pitch)) { if (owned) free(blocks); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
                 VkBuffer sb; VkDeviceSize so; uint8_t *dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so);
-                bc_decode(f, blocks, pitch, w, h, z, dst); free(blocks);
+                bc_decode(f, blocks, pitch, w, h, z, dst); if (owned) free(blocks);
                 VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
                 vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
             }
@@ -854,18 +902,19 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
             if (!mapped) lv_mapped = 0;
             if (is_sparse && !mapped && lv < 32 && (im->pkg_mip_valid & (1u << lv))) continue;
             int need_btnimg = (lv == 0 && ly == 0 && is_shadow_btnimg_candidate(t, im) && (slab == SHADOW_BTNIMG_BYTES || slab == SONIC_BTNIMG_BYTES));
-            VkBuffer sb; VkDeviceSize so; uint8_t *blocks = (f->dec || need_btnimg) ? malloc(slab) : NULL, *dst = blocks ? blocks : vk_scratch(slab, 16, &sb, &so);
+            int owned = 0;
+            VkBuffer sb; VkDeviceSize so; uint8_t *blocks = (f->dec || need_btnimg) ? pkg_tmp_get(slab, &owned) : NULL, *dst = blocks ? blocks : vk_scratch(slab, 16, &sb, &so);
             if ((f->dec || need_btnimg) && !blocks) { free(copy); return; }
             if (linear) {   // linear storage: rows of the texture's stride, one level, one layer
                 size_t stride = t->d.stride ? t->d.stride : pitch;
                 for (uint32_t y = 0; y < by * z; y++) memcpy(dst + y * pitch, mem + (size_t)y * stride, pitch);
-            } else if (nvn_deswizzle(&t->d, lv, ly, mem, dst, pitch)) { free(blocks); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+            } else if (nvn_deswizzle(&t->d, lv, ly, mem, dst, pitch)) { if (owned) free(blocks); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
             if (need_btnimg) maybe_swap_shadow_btnimg(im, t, lv, ly, slab, blocks);
             if (blocks) {
-                if (f->astc_bc) { dst = vk_scratch((size_t)bx * by * z * 16u, 16, &sb, &so); vk_bc1_to_astc4x4_slices(f->dec == 2, blocks, pitch, pitch * by, w, h, z, dst); }
+                if (f->hw_bc) { dst = vk_scratch((size_t)bx * by * z * vk_hw_bc_dst_bpb(f->hw_bc), 16, &sb, &so); vk_hw_bc_transcode(f->hw_bc, blocks, pitch, pitch * by, w, h, z, dst); }
                 else if (f->dec) { dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so); bc_decode(f, blocks, pitch, w, h, z, dst); }
                 else { dst = vk_scratch(slab, 16, &sb, &so); memcpy(dst, blocks, slab); }
-                free(blocks);
+                if (owned) free(blocks);
             }   // (BC the device lacks or live button atlas swap)
             VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
             vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);

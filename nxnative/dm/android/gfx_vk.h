@@ -51,7 +51,7 @@ typedef struct {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem;
     VkPipelineCache pcache;
-    int has_bc, has_astc, has_gs, has_gs_pointsize, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_draw_count, has_u8, has_img_fmt_list, has_store_none, has_load_none;
+    int has_bc, has_astc, has_etc2, has_gs, has_gs_pointsize, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_draw_count, has_u8, has_img_fmt_list, has_store_none, has_load_none;
     int has_divisor;       // vertexAttributeInstanceRateDivisor (VK_EXT_vertex_attribute_divisor or the KHR one): streams stepping per N instances (build_pipeline)
     int has_divisor_nonzero_first_inst;
     int has_clip_distance, has_cull_distance; // core shader features copied from VkPhysicalDeviceFeatures; SPIR-V BuiltIns require these when used
@@ -108,8 +108,8 @@ uint64_t vk_fence_done(void);   // the highest submission fence the GPU has comp
 
 // ---- formats and textures (gfx_vk_tex.c) ----
 // dec: a BC format the device lacks, decoded on the CPU (gfx_vk_tex.c bc_decode) into vk, dbpp bytes a texel; bw, bh and bpb stay the guest's blocks
-typedef struct { VkFormat vk; VkComponentMapping swz; uint8_t kind; uint8_t depth, stencil, compressed, is_int, is_sint, bw, bh, bpb, dec, dbpp, astc_bc; } vkfmt_t;
-static inline int vk_bc_gpu_decodes(const vkfmt_t *f) { return !f->astc_bc && f->dec >= 1 && f->dec <= 8; }   // BC1-BC5: blocks a pass drew decode on the GPU (gfx_vk_exec_passes.inc bc_decode_back)
+typedef struct { VkFormat vk; VkComponentMapping swz; uint8_t kind; uint8_t depth, stencil, compressed, is_int, is_sint, bw, bh, bpb, dec, dbpp, hw_bc; } vkfmt_t;
+static inline int vk_bc_gpu_decodes(const vkfmt_t *f) { return !f->hw_bc && f->dec >= 1 && f->dec <= 8; }   // BC1-BC5: blocks a pass drew decode on the GPU (gfx_vk_exec_passes.inc bc_decode_back)
 const vkfmt_t *vk_fmt(int nvn_format);   // NULL when the format has no Vulkan counterpart on this device
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst);   // (f->dec) gfx_vk_tex.c bc_decode
 enum { VK_BC_STRIP_ROWS = 32 };

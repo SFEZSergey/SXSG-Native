@@ -28,6 +28,7 @@ static inline int vk_quirk(enum vk_quirk q) { return g_vk_quirks[q]; }
 const char *vk_driver_kind(void);   // "qualcomm", "turnip", "mali", ... or "unknown": for logs and porter's driver choice
 int vk_is_mali(void);                // ARM Mali (proprietary or PanVK)
 int vk_is_mali_low(void);            // Low-end/entry Mali (MC1/MC2 or G31/G51/G52/G57)
+int vk_is_mali_high(void);           // High-end Valhall/5th-gen Mali (G710/G715/G720/G725/G925/Immortalis)
 int vk_is_adreno6xx(void);           // Adreno 6xx family (e.g. A610/A618/A619/A640/A650/A660)
 int vk_is_adreno7xx(void);           // Adreno 7xx family (e.g. A710/A720/A725/A730/A740/A750)
 int vk_is_xclipse(void);             // Samsung Xclipse (AMD RDNA mobile GPU + proprietary Vulkan)
