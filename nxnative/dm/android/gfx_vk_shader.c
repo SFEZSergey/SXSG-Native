@@ -1135,7 +1135,7 @@ static uint32_t *spv_fp16_relax_ex(uint32_t *w, uint32_t *nw_io, int is_cs) {
             if (n >= 3 && w[i + 2] < bound) tag[w[i + 2]] |= 8;   // Coordinate stays FP32; pixel compute Texel output may be FP16
             if (!is_cs && n >= 4 && w[i + 3] < bound) tag[w[i + 3]] |= 8;
             if (n > 5) for (uint32_t j = 5; j < n; j++) if (w[i + j] < bound) tag[w[i + j]] |= 8;
-        } else if ((op >= 207 && op <= 215) || op == 109 || op == 110 || op == 124) {
+        } else if ((op >= 180 && op <= 191) || (op >= 207 && op <= 215) || op == 109 || op == 110 || op == 124) {
             for (uint32_t j = 3; j < n; j++) if (w[i + j] < bound) tag[w[i + j]] |= 8;
             if (n >= 3 && w[i + 2] < bound) {
                 tag[w[i + 2]] |= 8;
@@ -2023,7 +2023,7 @@ static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, i
     if (stage == 1 && !s->depth_repl) w = spv_fp16_relax(w, &nw);
     else if (stage == 5) {
         int sxs_light_cs = (DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull &&
-                           (key == 0xb8615fe92535c6faull || key == 0x0ac18878bfffc3eaull);
+                           key == 0xb8615fe92535c6faull;
         w = spv_fp16_relax_ex(w, &nw, sxs_light_cs ? 2 : 1);
     }
     if (stage == 0 && clip_builtin && !V.has_clip_distance) spv_disable_clip_distance(w, &nw, key);

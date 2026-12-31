@@ -147,7 +147,7 @@ static void exec_ops(const uint8_t *p) {
             case 2: { chmask_st mask; memcpy(&mask, s->bytes, sizeof mask); if (S.chmask.mask != mask.mask) { bind_chmask(mask.mask); g_pipe_gen++; } break; }
             case 3: if (memcmp(&S.ms, s->bytes, sizeof S.ms)) { memcpy(&S.ms, s->bytes, sizeof S.ms); g_pipe_gen++; } break;
             case 4: if (memcmp(&S.poly, s->bytes, sizeof S.poly)) { memcpy(&S.poly, s->bytes, sizeof S.poly); g_pipe_gen++; } break;
-            case 5: if (memcmp(&S.ds, s->bytes, sizeof S.ds)) { memcpy(&S.ds, s->bytes, sizeof S.ds); g_pipe_gen++; if (S.pass_open == 1 && P_dep_detached && (S.ds.dt || S.ds.dw || S.ds.st)) vk_end_pass(); if (S.pass_open == 1 && ((P_dep_ro && S.ds.dw) || (P_dep_noload && S.ds.dt) || (P_sten_ro && S.ds.st))) vk_end_pass(); } break;
+            case 5: if (memcmp(&S.ds, s->bytes, sizeof S.ds)) { memcpy(&S.ds, s->bytes, sizeof S.ds); g_pipe_gen++; if (S.pass_open == 1 && P_dep_detached && (S.ds.dt || S.ds.dw || S.ds.st)) vk_end_pass(); if (S.pass_open == 1 && ((P_dep_ro && S.ds.dw) || (P_sten_ro && S.ds.st))) vk_end_pass(); } break;
             }
             break; }
         case OP_BIND_VATTR: { const p_bind_vattr *v = (const p_bind_vattr *)a; uint32_t nw[16] = {0}; for (int i = 0; i < v->n && v->first + i < 16; i++) nw[v->first + i] = v->st[i];

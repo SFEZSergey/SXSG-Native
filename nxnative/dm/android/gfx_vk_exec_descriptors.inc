@@ -65,6 +65,7 @@ static uint32_t g_dispatch[3], g_draw_binst;
 static uint64_t g_ssbo_gen[6];
 static struct { uint64_t epoch, pset_gen, ssbo_gen; uint32_t binst; VkBuffer b; VkDeviceSize o; int is_const; } g_drv0_fast[3];
 uint64_t nvn_sparse_gen(void);
+int nvn_sparse_pool(const void *pool);
 typedef struct { uint64_t gtex, vdrop, prel, dnow, vgen, fence, samp_seq; } stage_snap_t;
 static stage_snap_t g_tex_snap; static int g_tex_snap_on;
 #define SB_ALIGN 256   // storage buffers are bound from this boundary below their address (dm/android/tools/shader_vk.py SB_ALIGN, which the shaders were translated for)
@@ -244,8 +245,10 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
         }
         if (ii->imageView) {
             num = view_num(t, v);
-            if (im && !im->lin_mem && !im->novl && !(im->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)))
-                pk = im->pkg_sparse ? 3 : im->packaged ? 2 : 1;
+            if (im && !im->lin_mem && !im->novl && !(im->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) {
+                int is_sp = im->pkg_sparse || (t && t->pool && nvn_sparse_pool(t->pool));
+                pk = is_sp ? 3 : im->packaged ? 2 : 1;
+            }
             g_tvc[ck].epoch = g_set_epoch; g_tvc[ck].gen = gtex; g_tvc[ck].vdrop = vdrop; g_tvc[ck].dirty = dnow; g_tvc[ck].pkg_rel = prel; g_tvc[ck].vgen = vgen;
             g_tvc[ck].tid = tid; g_tvc[ck].dim = b->dim; g_tvc[ck].arr = b->flags & 1; g_tvc[ck].v = ii->imageView; g_tvc[ck].im = im;
             g_tvc[ck].num = num; g_tvc[ck].sc = sc; g_tvc[ck].unclamped = (uint8_t)u; g_tvc[ck].persist = (uint8_t)pk;

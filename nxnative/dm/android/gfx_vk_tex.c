@@ -329,7 +329,8 @@ static int bc45_eac_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("DM_VK_BC45_EAC");
-        on = V.has_etc2 && !(e && !atoi(e));
+        // Opt-in only: EAC modifier quantization introduces normal-map banding on smooth character faces.
+        on = V.has_etc2 && (e && atoi(e) != 0);
     }
     return on;
 }
@@ -666,12 +667,14 @@ static int ubwc_mode(void) {
     }
     return v;
 }
+static int sparse_tex(const tex_t *t);
 static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     vkimg_t *im = calloc(1, sizeof *im);
     const nvn_texdesc *d = &t->d;
     im->w = d->width ? d->width : 1; im->h = d->target == 0 || d->target == 3 ? 1 : (d->height ? d->height : 1);
     im->d = d->target == 2 ? (d->depth ? d->depth : 1) : 1; im->layers = layers_of(d);
     im->levels = d->levels ? d->levels : 1; im->orig_levels = im->levels; im->samples = d->samples > 1 ? d->samples : 1; im->target = d->target; im->nvn_format = d->format;
+    im->pkg_sparse = sparse_tex(t);
     if (bc_half_eligible(t, f)) {
         uint64_t ram = vk_sys_ram_mb();
         int is_btn_atlas = (d->width == 768 && d->height == 640) || (d->width == 1344 && d->height == 576);

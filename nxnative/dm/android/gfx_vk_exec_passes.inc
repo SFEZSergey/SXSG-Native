@@ -2,8 +2,8 @@
 // A pass is begun lazily: begin_pass() only sets it up (pass_open 2), and the first command that must run inside it begins it (pass_commit, pass_open 1).
 // Until then a clear of a whole attachment becomes that attachment's load op, so a tiler clears in tile memory instead of loading the
 // attachment from memory and clearing it with a draw; a pass that is set up and never used is dropped.
-static VkRenderingAttachmentInfo P_ca[8], P_da, P_sa; static VkRenderingInfo P_ri; static int P_cleared, P_cut_touch, P_can_fast_load, P_dep_detached, P_dep_ro, P_dep_noload, P_sten_ro; static uint8_t P_col_ro;
-uint64_t g_tbdr_stats[5];   // [0]=fast_clear, [1]=dep_drop, [2]=dstore_none, [3]=sstore_none, [4]=cstore_none
+static VkRenderingAttachmentInfo P_ca[8], P_da, P_sa; static VkRenderingInfo P_ri; static int P_cleared, P_cut_touch, P_can_fast_load, P_dep_detached, P_dep_ro, P_sten_ro;
+uint64_t g_tbdr_stats[4];   // [0]=fast_clear, [1]=dep_drop, [2]=dstore_none, [3]=sstore_none
 static const uint8_t *g_exec_next_op;
 static int rt_same(const p_set_rt *r);
 static int rt_empty(const p_set_rt *r);
@@ -25,14 +25,8 @@ static void color_alias_map(uint32_t n, const VkImageView views[8], uint32_t mas
 }
 static void bind_chmask(uint32_t mask) {
     if (S.pass_open && mask!=S.chmask.mask) {
-        if (S.pass_open == 1 && P_col_ro) {
-            for (int i = 0; i < S.ncol && i < 8; i++)
-                if ((P_col_ro & (1u << i)) && ((mask >> (4 * i)) & 0xfu)) { vk_end_pass(); break; }
-        }
-        if (S.pass_open) {
-            uint8_t map[8];color_alias_map((uint32_t)S.ncol,P_alias_views,mask,map);
-            if (memcmp(map,P_alias,sizeof map)) vk_end_pass();
-        }
+        uint8_t map[8];color_alias_map((uint32_t)S.ncol,P_alias_views,mask,map);
+        if (memcmp(map,P_alias,sizeof map)) vk_end_pass();
     }
     S.chmask.mask=mask;
 }
@@ -778,7 +772,7 @@ void vk_end_pass(void) {
     if (S.pass_open == 1) crumb_mark(0);
     g_pdiag_cnt = g_pdiag_inst = g_pdiag_ind = g_pdiag_idx = g_pdiag_prim = g_pdiag_fb_copy = 0;
     g_pdiag_vs = g_pdiag_fs = 0;
-    S.pass_open = 0; P_cleared = 0; P_cut_touch = 0; P_dep_detached = 0; P_dep_ro = 0; P_dep_noload = 0; P_sten_ro = 0; P_col_ro = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0;
+    S.pass_open = 0; P_cleared = 0; P_cut_touch = 0; P_dep_detached = 0; P_dep_ro = 0; P_sten_ro = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0;
     if (S.rt_unbound) { S.rt_n = 0; S.rt_has_dep = 0; S.rt_has_dview = 0; S.rt_unbound = 0; } g_order_pending = 0;
 }
 // a pass end before something that reads or writes pool memory other than through a uniform binding (copies, fills, dispatches, buffer ↔ texture
@@ -1006,7 +1000,7 @@ static int begin_pass(void) {
     P_cut_touch = cut_touch;   // deferred with the pass barrier into pass_commit() so empty/skipped passes emit zero stalls
     if (g_x_depth) { da.loadOp = sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; }
     if (g_x_color) for (int i = 0; i < ncol; i++) ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    P_da = da; P_sa = sa; P_cleared = 0; P_dep_detached = 0; P_dep_ro = 0; P_dep_noload = 0; P_sten_ro = 0; P_col_ro = 0; P_can_fast_load = !psplit && !g_x_color && !g_x_depth;
+    P_da = da; P_sa = sa; P_cleared = 0; P_dep_detached = 0; P_dep_ro = 0; P_sten_ro = 0; P_can_fast_load = !psplit && !g_x_color && !g_x_depth;
     P_ri = (VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, {w, h}}, layers, 0, (uint32_t)ncol, P_ca,
                              (S.daspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? &P_da : NULL, (S.daspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &P_sa : NULL};
     S.pass_open = 2; S.pass_w = w; S.pass_h = h; S.samples = samples; S.ncol = ncol; S.bound_pipe = VK_NULL_HANDLE;
@@ -1092,7 +1086,6 @@ static int clear_masked(const p_clear_color *c, VkRect2D r) {   // 1 = done
     return 1;
 }
 static void clear_color(const p_clear_color *c) {
-    if (S.pass_open == 1 && P_col_ro && c->index >= 0 && c->index < S.ncol && (P_col_ro & (1u << P_alias[c->index]))) vk_end_pass();
     if (!begin_pass()) return;
     if (c->index < 0 || c->index >= S.ncol) return;
     p_clear_color mapped=*c;mapped.index=P_alias[c->index];c=&mapped;
@@ -1218,25 +1211,14 @@ static int ds_store_none_on(void) {
     return on;
 }
 static void try_ds_store_none(void) {
-    if (S.pass_open != 2 || !ds_store_none_on() || !V.has_store_none || !g_exec_next_op) return;
+    if (S.pass_open != 2 || !ds_store_none_on() || !V.has_store_none || !g_exec_next_op || !S.daspect || !P_att[8].im) return;
     if (g_pd_state || pixel_history_busy() || g_x_listpasses || g_x_tracepass >= 0 || g_x_depth) return;
-    int can_d = (S.daspect & VK_IMAGE_ASPECT_DEPTH_BIT) && P_att[8].im && P_da.imageView &&
+    int can_d = (S.daspect & VK_IMAGE_ASPECT_DEPTH_BIT) && P_da.imageView &&
                 P_da.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR && P_da.storeOp == VK_ATTACHMENT_STORE_OP_STORE && !S.ds.dw;
-    int can_d_noload = can_d && !S.ds.dt && V.has_load_none && P_da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
-    int can_s = (S.daspect & VK_IMAGE_ASPECT_STENCIL_BIT) && P_att[8].im && P_sa.imageView &&
+    int can_s = (S.daspect & VK_IMAGE_ASPECT_STENCIL_BIT) && P_sa.imageView &&
                 P_sa.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR && P_sa.storeOp == VK_ATTACHMENT_STORE_OP_STORE && !S.ds.st;
-    uint8_t can_c = 0;
-    if (!g_x_color) {
-        for (int i = 0; i < S.ncol && i < 8; i++) {
-            if (P_ca[i].imageView && P_att[i].im && P_att[i].im != &g_s0_image &&
-                P_ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR && P_ca[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
-                ((S.chmask.mask >> (4 * i)) & 0xfu) == 0u)
-                can_c |= (uint8_t)(1u << i);
-        }
-    }
-    if (!can_d && !can_s && !can_c) return;
+    if (!can_d && !can_s) return;
     ds_st ds = S.ds;
-    chmask_st cm = S.chmask;
     int ended = 0;
     int unbound = 0; const uint8_t *q = g_exec_next_op;
     for (int step = 0; step < 512; step++) {
@@ -1246,35 +1228,20 @@ static void try_ds_store_none(void) {
         switch (h.op) {
         case OP_BIND_STATE: {
             const p_bind_state *bs = (const p_bind_state *)a;
-            if (bs->kind == 2) memcpy(&cm, bs->bytes, sizeof cm);
-            else if (bs->kind == 5) memcpy(&ds, bs->bytes, sizeof ds);
+            if (bs->kind == 5) memcpy(&ds, bs->bytes, sizeof ds);
             break;
         }
         case OP_DRAW:
         case OP_DRAW_IDX:
         case OP_DRAW_TF:
             if (unbound) { ended = 1; break; }
-            if (ds.dw) { can_d = 0; can_d_noload = 0; }
-            if (ds.dt) can_d_noload = 0;
+            if (ds.dw) can_d = 0;
             if (ds.st) can_s = 0;
-            if (can_c) {
-                for (int i = 0; i < S.ncol && i < 8; i++)
-                    if ((can_c & (1u << i)) && ((cm.mask >> (4 * i)) & 0xfu)) can_c &= (uint8_t)~(1u << i);
-            }
-            if (!can_d && !can_s && !can_c) return;
+            if (!can_d && !can_s) return;
             break;
-        case OP_CLEAR_COLOR: {
-            if (unbound) { ended = 1; break; }
-            const p_clear_color *cc = (const p_clear_color *)a;
-            if (cc->index >= 0 && cc->index < S.ncol) can_c &= (uint8_t)~(1u << P_alias[cc->index]);
-            if (!can_d && !can_s && !can_c) return;
-            break;
-        }
         case OP_CLEAR_DS:
             if (unbound) { ended = 1; break; }
-            can_d = 0; can_d_noload = 0; can_s = 0;
-            if (!can_c) return;
-            break;
+            return;
         case OP_JUMP:
         case OP_CALL:
         case OP_RENDER_COND:
@@ -1312,10 +1279,6 @@ static void try_ds_store_none(void) {
         P_da.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
         P_dep_ro = 1;
         __atomic_fetch_add(&g_tbdr_stats[2], 1, __ATOMIC_RELAXED);
-        if (can_d_noload) {
-            P_da.loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
-            P_dep_noload = 1;
-        }
     }
     if (can_s) {
         P_sa.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
@@ -1323,16 +1286,6 @@ static void try_ds_store_none(void) {
         __atomic_fetch_add(&g_tbdr_stats[3], 1, __ATOMIC_RELAXED);
         if (V.has_load_none && P_sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
             P_sa.loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
-    }
-    if (can_c) {
-        for (int i = 0; i < S.ncol && i < 8; i++) {
-            if (!(can_c & (1u << i))) continue;
-            P_ca[i].storeOp = VK_ATTACHMENT_STORE_OP_NONE;
-            P_col_ro |= (uint8_t)(1u << i);
-            if (V.has_load_none && P_ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
-                P_ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
-            __atomic_fetch_add(&g_tbdr_stats[4], 1, __ATOMIC_RELAXED);
-        }
     }
 }
 
