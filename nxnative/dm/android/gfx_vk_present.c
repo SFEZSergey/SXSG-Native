@@ -750,6 +750,7 @@ static const char *const OVM_SCHEMES[3] = {"Auto", "Standard", "Classic"};
 static const char *const OVM_FSR_MODES[3] = {"Off", "SGSR", "FSR 1.0"};
 static const char *const OVM_QUALITIES[3] = {"Low", "Medium", "High"};
 __attribute__((weak)) void dm_driver_label(char *out, int cap) { if (cap > 0) out[0] = 0; }
+__attribute__((weak)) void dm_menu_update_label(char *out, int cap) { snprintf(out, (size_t)cap, "Install"); }
 __attribute__((weak)) void dm_menu_dlc_label(char *out, int cap) { snprintf(out, (size_t)cap, "Install"); }
 __attribute__((weak)) void dm_menu_lsfg_label(char *out, int cap) { snprintf(out, (size_t)cap, "Off"); }
 __attribute__((weak)) void dm_menu_lsfg_dll_label(char *out, int cap) { snprintf(out, (size_t)cap, "Select"); }
@@ -862,6 +863,10 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
             const char *val = OVM_QUALITIES[q];
             float bw = cv_text_w(val, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
             cv_button_s(cv, b, val, 0, 0, is);
+        } else if (it == OVM_UPDATE) {
+            char v[32]; dm_menu_update_label(v, (int)sizeof v);
+            float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, v, 0, 0, is);
         } else if (it == OVM_DLC) {
             char v[32]; dm_menu_dlc_label(v, (int)sizeof v);
             float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};

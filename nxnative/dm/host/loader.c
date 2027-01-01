@@ -961,6 +961,16 @@ static uint64_t loader_sys_ram_mb(void) {
     return 8192ull;
 }
 
+int dm_game_is_v110(void) {
+    for (int i = 0; i < g_nmod; i++) {
+        if (!strcmp(g_mod[i].name, "main")) {
+            return !strcmp(g_mod[i].build_id, "c8cdbfd621a6b29b9ddfa452d2ca705e") ||
+                   !strcmp(g_mod[i].build_id, "d91c67509c6aed8d949e33c6b1aee307");
+        }
+    }
+    return 0;
+}
+
 void dm_game_render_patch(int width, int height) {
     int valid = 0;
     for (unsigned r = 0; r < sizeof sxsg_render_heights / sizeof sxsg_render_heights[0]; r++)

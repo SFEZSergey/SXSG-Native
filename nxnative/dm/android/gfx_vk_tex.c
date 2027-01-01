@@ -1256,9 +1256,13 @@ void vk_tex_sweep(void) {
     uint64_t sweep_mod = ram_mb <= 4608ull ? 30ull : ram_mb <= 6656ull ? 120ull : 300ull;
     int tight_gpu = (vk_is_mali() || vk_is_adreno6xx() || vk_is_adreno7xx() || vk_is_xclipse()) && ram_mb > 4608ull && ram_mb <= 6656ull;
     int ram8g = ram_mb > 6656ull && ram_mb <= 9216ull;
-    if (tight_gpu) sweep_mod = 90ull;
+    if (tight_gpu) sweep_mod = 45ull;
     else if (ram8g) sweep_mod = 120ull;
     if (++g_tex_frame % sweep_mod) return;
+    if (ram_mb <= 6656ull && g_bc7.out_buf && g_bc7.out_cap > 0) {
+        vk_defer_free_buffer(g_bc7.out_buf, g_bc7.out_mem);
+        g_bc7.out_buf = VK_NULL_HANDLE; g_bc7.out_mem = VK_NULL_HANDLE; g_bc7.out_cap = 0;
+    }
     uint64_t idle = 0, lru = 0, before = nvn_dirty_released();
     pthread_mutex_lock(&g_img_mu);
     pkg_age *v = NULL; size_t nv = 0, cap = 0;
@@ -1284,7 +1288,7 @@ void vk_tex_sweep(void) {
         }
     }
     uint64_t rel_ev = 0, rel_bytes = 0;
-    uint64_t rel_idle = ram_mb <= 4608ull ? 15ull : 60ull;
+    uint64_t rel_idle = ram_mb <= 4608ull ? 15ull : tight_gpu ? 30ull : 60ull;
     {
         akey rks[1024]; int nrk = 0;
         for (uint32_t i = 0; i < g_by_key.cap && nrk < 1024; i++) {
@@ -1312,10 +1316,10 @@ void vk_tex_sweep(void) {
         }
     }
     uint64_t cold_ev = 0, cold_bytes = 0;
-    uint64_t trig_bytes = ram_mb <= 4608ull ? (96ull << 20)  : tight_gpu ? (256ull << 20) : ram_mb <= 6656ull ? (320ull << 20) : ram8g ? (384ull << 20) : (512ull << 20);
-    uint64_t tgt_bytes  = ram_mb <= 4608ull ? (64ull << 20)  : tight_gpu ? (192ull << 20) : ram_mb <= 6656ull ? (224ull << 20) : ram8g ? (288ull << 20) : (448ull << 20);
-    uint64_t cold_idle  = ram_mb <= 4608ull ? 60ull : tight_gpu ? 240ull : ram_mb <= 6656ull ? 300ull : ram8g ? 360ull : 600ull;
-    uint64_t ev_cap     = ram_mb <= 4608ull ? 512ull : 256ull;
+    uint64_t trig_bytes = ram_mb <= 4608ull ? (96ull << 20)  : tight_gpu ? (160ull << 20) : ram_mb <= 6656ull ? (256ull << 20) : ram8g ? (384ull << 20) : (512ull << 20);
+    uint64_t tgt_bytes  = ram_mb <= 4608ull ? (64ull << 20)  : tight_gpu ? (112ull << 20) : ram_mb <= 6656ull ? (192ull << 20) : ram8g ? (288ull << 20) : (448ull << 20);
+    uint64_t cold_idle  = ram_mb <= 4608ull ? 60ull : tight_gpu ? 120ull : ram_mb <= 6656ull ? 240ull : ram8g ? 360ull : 600ull;
+    uint64_t ev_cap     = ram_mb <= 4608ull ? 512ull : tight_gpu ? 384ull : 256ull;
     if (g_img_bytes > trig_bytes) {
         evict_ent *ev = NULL; size_t nev = 0, ecap = 0;
         for (uint32_t i = 0; i < g_by_key.cap; i++) {

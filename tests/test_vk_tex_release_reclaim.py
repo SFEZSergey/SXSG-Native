@@ -18,7 +18,7 @@ class TexReleaseReclaimTest(unittest.TestCase):
         self.assertIn("im->used = g_tex_frame; im->released = 0;", src)
         self.assertIn("mark_img_released(&ready[i]);", src)
         self.assertIn("reclaimed %llu finalized textures", src)
-        self.assertIn("uint64_t rel_idle = ram_mb <= 4608ull ? 15ull : 60ull;", src)
+        self.assertIn("uint64_t rel_idle = ram_mb <= 4608ull ? 15ull : tight_gpu ? 30ull : 60ull;", src)
 
     @unittest.skipUnless(shutil.which("cc"), "requires a C compiler")
     def test_zc_chunk_size_for_8gb(self):

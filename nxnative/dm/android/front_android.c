@@ -95,8 +95,35 @@ void dm_menu_mods_label(char *out, int cap) {
     if (c > 0) snprintf(out, (size_t)cap, "%d active", c);
     else snprintf(out, (size_t)cap, "Manage");
 }
+static int scan_installed_dlc_count(const char *root) {
+    if (!root || !*root) return 0;
+    char dirp[640];
+    snprintf(dirp, sizeof dirp, "%s/aoc", root);
+    DIR *d = opendir(dirp);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+void dm_menu_update_label(char *out, int cap) {
+    extern __attribute__((weak)) int dm_game_is_v110(void);
+    if (dm_game_is_v110 && dm_game_is_v110()) snprintf(out, (size_t)cap, "v1.1.0");
+    else snprintf(out, (size_t)cap, "Install");
+}
 void dm_menu_dlc_label(char *out, int cap) {
     int c = atomic_load(&g_dlc_installed_count);
+    if (c == 0) {
+        const char *root = getenv("DM_ROOT");
+        if (root && *root) {
+            int found = scan_installed_dlc_count(root);
+            if (found > 0) { atomic_store(&g_dlc_installed_count, found); c = found; }
+        }
+    }
     if (c > 0) snprintf(out, (size_t)cap, "+%d Installed", c);
     else snprintf(out, (size_t)cap, "Install");
 }
@@ -2790,7 +2817,7 @@ static void pad_mark_used(int32_t device, int p) {   // p: the player its input 
     // touch, and player 2's presses used to hide those controls (PR #238 review)
     if (p < 0 || dm_player_seen_as(p) != 0) return;
     if (atomic_exchange(&g_overlay, 0)) dm_overlay_redraw();
-    if (device >= 0 && device != atomic_load(&g_auto_pad_dev)) {
+    if (atomic_load(&g_set_labels) < 0 && device >= 0 && device != atomic_load(&g_auto_pad_dev)) {
         atomic_store(&g_auto_pad_dev, device);
         int st = pad_dev_style_now(device);
         if (st >= 0 && st != pad_style()) pad_apply_style(st, 0, "auto-detected controller");
