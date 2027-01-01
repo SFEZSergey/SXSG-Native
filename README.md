@@ -8,7 +8,7 @@ Native arm64 Android port of **Sonic X Shadow Generations** (`01005EA01C0FC000`)
 ## Requirements
 
 - **OS:** Android 10+ (`arm64-v8a`)
-- **RAM:** 4+ GB (automatic `540p` / `Low` survival tier on 6 GB; 8–12+ GB recommended)
+- **RAM:** 6+ GB (automatic `540p` / `Low` survival tier on 6 GB; 8–12+ GB recommended)
 - **GPU:** Vulkan 1.1+ — Adreno (bundled Mesa Turnip + custom driver import), ARM Mali (experimental), Samsung Xclipse (experimental)
 - **Storage:** **15+ GB** free internal or SD card storage after unpacking (**~20 GB** free recommended during first-run extraction)
 
