@@ -492,13 +492,72 @@ HLE_FORCE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", "fsp-srv; add-on con
     *out = aoc_dir(dir, sizeof dir, index) ? romfs_work_size(dir) : 0x1000;   // an index the host does not have: the earlier minimum; the mount then fails
     return RES_OK;
 }
+static int aoc_overlay_append(char *dst, size_t cap, size_t *pos, const char *cand) {
+    struct stat st;
+    if (stat(cand, &st) || !S_ISDIR(st.st_mode)) return 0;
+    size_t n = strlen(cand);
+    if (*pos + n + 2 >= cap) return 0;
+    if (*pos > 0) dst[(*pos)++] = ':';
+    memcpy(dst + *pos, cand, n);
+    *pos += n;
+    dst[*pos] = 0;
+    return 1;
+}
+static void aoc_build_overlay(int index, char *out, size_t cap) {
+    out[0] = 0;
+    const char *env = getenv("DM_AOC_OVERLAY");
+    if (!env || !*env || index < 0 || index > 0xfff) return;
+    uint64_t tid = ((uint64_t)DM_GAME_PROGRAM_ID & ~0xfffull) | (uint64_t)index;
+    size_t pos = 0;
+    const char *p = env;
+    while (*p) {
+        const char *c = strchr(p, ':');
+        size_t len = c ? (size_t)(c - p) : strlen(p);
+        if (len > 0 && len < 900) {
+            char root[904], cand[1024];
+            memcpy(root, p, len); root[len] = 0;
+            snprintf(cand, sizeof cand, "%s/aoc/%d", root, index);
+            aoc_overlay_append(out, cap, &pos, cand);
+            snprintf(cand, sizeof cand, "%s/atmosphere/contents/%016llX/romfs", root, (unsigned long long)tid);
+            if (!aoc_overlay_append(out, cap, &pos, cand)) {
+                snprintf(cand, sizeof cand, "%s/atmosphere/contents/%016llx/romfs", root, (unsigned long long)tid);
+                aoc_overlay_append(out, cap, &pos, cand);
+            }
+            if (index == 4) {
+                snprintf(cand, sizeof cand, "%s/romfs/raw/dlc/dlcmov", root);
+                aoc_overlay_append(out, cap, &pos, cand);
+                snprintf(cand, sizeof cand, "%s/main/raw/dlc/dlcmov", root);
+                aoc_overlay_append(out, cap, &pos, cand);
+                snprintf(cand, sizeof cand, "%s/hover_boost/raw/dlc/dlcmov", root);
+                aoc_overlay_append(out, cap, &pos, cand);
+                snprintf(cand, sizeof cand, "%s/raw/dlc/dlcmov", root);
+                aoc_overlay_append(out, cap, &pos, cand);
+            }
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+}
 HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → DM_AOC_DIR/<index> (read-only)", Result, h_fs_MountAoc, const char *name, int index, void *cache, size_t sz) {
     (void)cache; (void)sz; char dir[1024];
     if (!aoc_dir(dir, sizeof dir, index)) {
         LOG("fs mount add-on content %s: index %d does not exist (DM_AOC_DIR=%s)", name, index, getenv("DM_AOC_DIR") ? getenv("DM_AOC_DIR") : "unset");
         return RES_TARGET_NOT_FOUND;
     }
-    return mount(name, dir, 1);   // mount_ex logs it
+    Result r = mount(name, dir, 1);   // mount_ex logs it
+    if (r == RES_OK && getenv("DM_AOC_OVERLAY")) {
+        char ov[4096];
+        aoc_build_overlay(index, ov, sizeof ov);
+        if (ov[0]) {
+            PATH_LOCK();
+            for (int i = 0; i < g_nmnt; i++) if (!strcmp(g_mnt[i].name, name)) {
+                strlcpy(g_mnt[i].overlay, ov, sizeof g_mnt[i].overlay);
+                break;
+            }
+            LOG("fs mount add-on content %s (index %d): overlay -> %s", name, index, ov);
+        }
+    }
+    return r;
 }
 // System data archives are firmware content, which the tool does not ship. DM_SYSDATA=<folder>: the player's own, one RomFS folder per title, <folder>/<16-digit title ID>
 // (porter --firmware extracts the profile's sysdata titles from their firmware dump into the data pack). Without it, 0100000000000802, MiiModel (Mario Kart 8 Deluxe mounts it as

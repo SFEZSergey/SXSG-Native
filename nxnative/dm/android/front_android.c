@@ -3315,8 +3315,8 @@ static void mods_init(const char *root_dir) {
     closedir(d);
     if (nn > 1) qsort(names, (size_t)nn, sizeof names[0], mod_cmp_str);
 
-    char overlay[4096] = "";
-    size_t pos = 0;
+    char overlay[4096] = "", aoc_overlay[4096] = "";
+    size_t pos = 0, apos = 0;
     int active = 0;
     for (int i = 0; i < nn; i++) {
         int off = 0;
@@ -3324,9 +3324,15 @@ static void mods_init(const char *root_dir) {
         if (off) continue;
         char base[900], resolved[960];
         snprintf(base, sizeof base, "%s/%s", mods_dir, names[i]);
-        static const char *const subs[4] = {"romfs", "RomFS", "raw", "image"};
+        static const char *const subs[] = {
+            "atmosphere/contents/01005EA01C0FC000/romfs",
+            "atmosphere/contents/01005ea01c0fc000/romfs",
+            "atmosphere/contents/01005EA01C0FC001/romfs",
+            "atmosphere/contents/01005ea01c0fc001/romfs",
+            "romfs", "RomFS", "main", "image"
+        };
         strlcpy(resolved, base, sizeof resolved);
-        for (int k = 0; k < 4; k++) {
+        for (size_t k = 0; k < sizeof(subs) / sizeof(subs[0]); k++) {
             char sub[960]; snprintf(sub, sizeof sub, "%s/%s", base, subs[k]);
             if (mod_is_dir(sub)) { strlcpy(resolved, sub, sizeof resolved); break; }
         }
@@ -3338,6 +3344,13 @@ static void mods_init(const char *root_dir) {
             overlay[pos] = 0;
             active++;
             LOG("[mods] active RomFS mod: %s -> %s", names[i], resolved);
+        }
+        size_t blen = strlen(base);
+        if (apos + blen + 2 < sizeof aoc_overlay) {
+            if (apos > 0) aoc_overlay[apos++] = ':';
+            memcpy(aoc_overlay + apos, base, blen);
+            apos += blen;
+            aoc_overlay[apos] = 0;
         }
     }
     if (pos > 0) {
@@ -3353,6 +3366,19 @@ static void mods_init(const char *root_dir) {
         }
         setenv("DM_ROMFS_OVERLAY", overlay, 1);
         LOG("[mods] %d mod(s) mounted into DM_ROMFS_OVERLAY", active);
+    }
+    if (apos > 0) {
+        const char *aprev = getenv("DM_AOC_OVERLAY");
+        if (aprev && *aprev) {
+            size_t plen = strlen(aprev);
+            if (apos + plen + 2 < sizeof aoc_overlay) {
+                aoc_overlay[apos++] = ':';
+                memcpy(aoc_overlay + apos, aprev, plen);
+                apos += plen;
+                aoc_overlay[apos] = 0;
+            }
+        }
+        setenv("DM_AOC_OVERLAY", aoc_overlay, 1);
     }
     atomic_store(&g_mods_active_count, active);
     for (int i = 0; i < nn; i++) free(names[i]);
